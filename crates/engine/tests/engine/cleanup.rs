@@ -1094,6 +1094,27 @@ fn deleting_the_only_copy_asks_twice() {
     });
 }
 
+/// La preuve lue au départ n'est plus la dernière sauvegarde : dans le doute rien ne part, et le passage
+/// suivant fait le travail.
+#[test]
+fn a_backup_finishing_during_a_pass_only_postpones_it() {
+    block_on(async {
+        let lab = Lab::new(plain(2)).await;
+        lab.settle().await;
+        lab.enable(&months(90)).await;
+        let (engine, to) = (lab.w.engine.clone(), lab.backups.path().to_owned());
+        lab.hook("SELECT", move |_| {
+            engine.backup(&root(), &to).unwrap();
+            Act::Go
+        });
+        let run = lab.pass().await;
+        assert_eq!(run.removed, 0, "{run:?}");
+        assert_eq!(run.kept["not_backed_up"], 2, "{run:?}");
+        assert_eq!(lab.uids("INBOX").len(), 2);
+        assert_eq!(lab.pass().await.removed, 2);
+    });
+}
+
 #[test]
 fn the_scheduler_runs_it_when_due() {
     block_on(async {
@@ -1103,6 +1124,13 @@ fn the_scheduler_runs_it_when_due() {
         .await;
         lab.settle().await;
         lab.enable(&months(90)).await;
+        // Sans l'entretien : sa sauvegarde, finie au milieu du passage, le reporterait (essai précédent).
+        let mut settings = lab.w.engine.maintenance_settings(&root()).unwrap();
+        settings.enabled = false;
+        lab.w
+            .engine
+            .set_maintenance_settings(&root(), settings)
+            .unwrap();
         lab.w.engine.start().unwrap();
         let until = async |n: usize| {
             for _ in 0..500 {
@@ -1114,7 +1142,8 @@ fn the_scheduler_runs_it_when_due() {
             }
             panic!("passage {n} jamais fait");
         };
-        assert_eq!(until(1).await[0].removed, 2);
+        let first = until(1).await.remove(0);
+        assert_eq!(first.removed, 2, "{first:?}");
         tokio::time::sleep(Duration::from_millis(200)).await;
         until(1).await;
         lab.w.clock.advance(3600);
