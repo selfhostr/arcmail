@@ -131,9 +131,12 @@ describe('accès aux boîtes', () => {
     const user = open(`/clients/${CABINET}`);
     await table();
     await person(user, 'julien.morel');
-    watchRoles(() => HttpResponse.json({ code: 'internal', message: 'base occupée' }, { status: 500 }));
+    let refuse = () => {};
+    const held = new Promise<void>((go) => (refuse = go));
+    watchRoles(() => HttpResponse.json({ code: 'internal', message: 'base occupée' }, { status: 500 }), held);
     await user.click(grant('julien.morel', 'Comptabilité'));
     expect(grant('julien.morel', 'Comptabilité').checked).toBe(true);
+    refuse();
     await screen.findByText(/Accès de julien\.morel inchangés/, {}, slow);
     await waitFor(() => expect(grant('julien.morel', 'Comptabilité').checked).toBe(false), slow);
     expect(grant('julien.morel', 'Julien Morel').checked).toBe(true);
@@ -334,7 +337,8 @@ describe('détail et import', () => {
     const user = open(`/clients/${CABINET}?archive=1`);
     await screen.findByRole('heading', { name: 'Messagerie actuelle' }, slow);
     await user.click(await screen.findByRole('button', { name: /^Réessayer uid 4812/ }, slow));
-    await screen.findByText('Repris au prochain passage.', {}, slow);
+    // Sur la ligne et dans la notification.
+    await screen.findAllByText('Repris au prochain passage.', {}, slow);
     await user.click(await screen.findByRole('button', { name: 'Confirmer avoir vu' }, slow));
     await waitFor(
       () => expect(screen.queryByRole('button', { name: 'Confirmer avoir vu' })).toBeNull(),
