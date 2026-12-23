@@ -1,0 +1,24 @@
+/* Les lignes de dossier et d'archive de la colonne, avec leur bouton « … ». Repris de Plimail. */
+
+.row {
+  position: relative;
+}
+
+/* Au survol, au clavier et tant que son menu est ouvert ; il couvre le nombre, qui reste lu. */
+.more {
+  position: absolute;
+  top: 50%;
+  right: var(--space-2);
+  display: none;
+  transform: translateY(-50%);
+  background: var(--c-canvas);
+}
+
+.open > .more {
+  display: inline-flex;
+}
+
+.row:hover > .more,
+.row:focus-within > .more {
+  display: inline-flex;
+}

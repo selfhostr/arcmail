@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Arcmail</title>
+<link rel="icon" href="icons/icon.svg">
+<link rel="stylesheet" href="ui.css">
+<main>
+  <form id="setup" hidden>
+    <label><span data-i18n="serverAddress"></span>
+      <input id="address" type="text" placeholder="http://arcmail:8484" spellcheck="false" autocomplete="off">
+    </label>
+    <p class="note" data-i18n="addressLocked" id="locked" hidden></p>
+    <button class="primary" data-i18n="signIn"></button>
+  </form>
+
+  <form id="search" hidden>
+    <div class="row">
+      <input id="text" class="grow" type="search" data-i18n-placeholder="quickSearch">
+      <button type="button" class="icon" id="advancedToggle" aria-expanded="false" data-i18n-label="advancedSearch">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10m4 0h2M4 17h2m4 0h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
+      </button>
+      <button class="icon primary" data-i18n-label="search">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      </button>
+    </div>
+    <label id="tenantRow" hidden><span data-i18n="client"></span><select id="tenant"></select></label>
+    <div id="advanced" class="status" hidden>
+      <label><span data-i18n="from"></span><input id="from" type="text"></label>
+      <label><span data-i18n="to"></span><input id="to" type="text"></label>
+      <div class="pair">
+        <label><span data-i18n="dateFrom"></span><input id="dateFrom" type="date"></label>
+        <label><span data-i18n="dateTo"></span><input id="dateTo" type="date"></label>
+      </div>
+      <label><span data-i18n="archive"></span><select id="archive"></select></label>
+      <label><span data-i18n="folder"></span><select id="folder" disabled></select></label>
+      <label class="check"><input id="attachment" type="checkbox"><span data-i18n="attachment"></span></label>
+    </div>
+  </form>
+
+  <section class="status" id="status" aria-live="polite" hidden>
+    <div class="count" id="count"></div>
+    <progress id="progress" hidden></progress>
+    <div class="note" id="note" hidden></div>
+    <div class="error" id="error" role="alert" hidden></div>
+    <div class="row">
+      <button id="more" data-i18n="more" hidden></button>
+      <button id="stop" data-i18n="stop" hidden></button>
+      <button id="retry" data-i18n="retry" hidden></button>
+      <span class="grow"></span>
+      <button id="clear" data-i18n="clear" hidden></button>
+    </div>
+  </section>
+</main>
+<footer hidden>
+  <span class="grow" id="host"></span>
+  <button type="button" class="icon" id="settings" data-i18n-label="serverAddress">
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1m-8.6 8.6-2.1 2.1"/></svg>
+  </button>
+</footer>
+<script type="module" src="search.js"></script>

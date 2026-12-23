@@ -1,0 +1,4 @@
+/* La commande à copier ne touche pas le premier champ. */
+.command {
+  margin-bottom: var(--space-8);
+}

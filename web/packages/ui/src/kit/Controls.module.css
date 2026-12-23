@@ -1,0 +1,166 @@
+/* Les commandes des lignes de réglage (choix segmenté, liste, interrupteur). La ligne est celle du kit. */
+.seg {
+  display: inline-flex;
+  gap: 2px;
+  margin: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--c-surface-2);
+}
+
+.seg legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+}
+
+.seg label {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: var(--size-control-sm);
+  padding: 0 var(--space-6);
+  border-radius: var(--radius-chip);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  cursor: pointer;
+}
+
+/* The label is drawn at --size-control-sm (28 px at normal density); its hit area reaches 4 px more. */
+.seg label::before {
+  content: "";
+  position: absolute;
+  inset: -2px 0;
+}
+
+.seg label:has(input:checked) {
+  background: var(--c-line-strong);
+  color: var(--c-ink);
+}
+
+.seg label:has(input:focus-visible) {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.seg input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.sel {
+  height: var(--size-control);
+  padding: 0 var(--space-6);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-control);
+  background: var(--c-surface-2);
+  color: var(--c-ink);
+  font: var(--fs-md) var(--font-ui);
+}
+
+.tog {
+  position: relative;
+  width: 38px;
+  height: 22px;
+}
+
+.tog input {
+  position: absolute;
+  inset: -5px 0;
+  width: 100%;
+  height: calc(100% + 10px);
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.tog span {
+  position: absolute;
+  inset: 0;
+  border-radius: 11px;
+  background: var(--c-line-strong);
+  pointer-events: none;
+}
+
+.tog span::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--c-ink-2);
+}
+
+.tog:has(input:checked) span {
+  background: var(--c-ink);
+}
+
+.tog:has(input:checked) span::after {
+  left: 18px;
+  background: var(--c-canvas);
+}
+
+.tog:has(input:focus-visible) {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+  border-radius: 11px;
+}
+
+.error {
+  margin: var(--space-4) 0 0;
+  color: var(--c-warning-ink);
+  font-size: var(--fs-md);
+}
+
+/* Réglages > Courrier > Raccourcis clavier: the key of an action, pressed to change it. */
+.keyCtl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.keyBtn {
+  min-width: 72px;
+  height: var(--size-control);
+  padding: 0 var(--space-6);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-item);
+  background: var(--c-surface-2);
+  color: var(--c-ink);
+  font: var(--fs-md) var(--font-ui);
+  cursor: pointer;
+}
+
+.keyBtn kbd {
+  font: 600 var(--fs-md) var(--font-mono, var(--font-ui));
+}
+
+.keyBtn[data-capturing] {
+  border-color: var(--c-ink-2);
+  color: var(--c-ink-2);
+}
+
+.keyReset,
+.keyResetAll {
+  border: 0;
+  background: transparent;
+  color: var(--c-ink-2);
+  font: var(--fs-md) var(--font-ui);
+  cursor: pointer;
+}
+
+.keyReset:hover,
+.keyResetAll:hover {
+  color: var(--c-ink);
+}
+
+.keyResetAll {
+  align-self: flex-start;
+  padding: 12px 0;
+}

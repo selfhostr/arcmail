@@ -1,0 +1,22 @@
+[package]
+name = "arcmail-mime"
+description = "Découpage sans perte des messages et lecture des métadonnées"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-core.workspace = true
+base64.workspace = true
+# full_encoding : GB18030, Shift_JIS, Big5, etc.
+mail-parser = { workspace = true, features = ["full_encoding"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

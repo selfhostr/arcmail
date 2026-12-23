@@ -1,0 +1,77 @@
+/* Le journal en tableau, sur toute la largeur, dans la carte des groupes des Réglages. */
+
+.journal {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-8);
+}
+
+.filters label,
+.filter {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.date {
+  width: auto;
+}
+
+.card {
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius-card);
+  background: var(--c-surface-raised);
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-md);
+}
+
+.table th {
+  padding: var(--density-row) 16px;
+  border-bottom: 1px solid var(--c-line);
+  color: var(--c-ink-2);
+  font-weight: var(--fw-medium);
+  text-align: left;
+}
+
+.table td {
+  padding: var(--density-row) 16px;
+  border-bottom: 1px solid var(--c-line);
+  color: var(--c-ink);
+  vertical-align: baseline;
+}
+
+.table tr:last-child td {
+  border-bottom: 0;
+}
+
+.when {
+  width: 1%;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.raw {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--c-advisory);
+  font-size: var(--fs-sm);
+}
+
+.table td.detail {
+  width: 50%;
+  color: var(--c-ink-2);
+}

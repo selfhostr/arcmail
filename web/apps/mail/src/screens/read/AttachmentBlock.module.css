@@ -1,0 +1,211 @@
+/* Repris de Plimail : les pièces au pied de l’en-tête, un titre puis des cartes de 176 px. */
+
+.block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--c-line);
+  outline: none;
+  scroll-margin: var(--space-8);
+}
+
+.block:focus-visible {
+  border-radius: var(--radius-item);
+  outline: 2px solid var(--c-ink);
+  outline-offset: 4px;
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  min-height: 28px;
+  font-size: var(--fs-md);
+}
+
+.title {
+  margin: 0;
+  white-space: nowrap;
+  color: var(--c-ink);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+}
+
+.all {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 28px;
+  margin-left: auto;
+  white-space: nowrap;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink-body);
+  font: inherit;
+  font-size: var(--fs-sm);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.all:hover {
+  border-color: var(--c-ink-3);
+  color: var(--c-ink);
+}
+
+.tiles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 176px;
+}
+
+/* The whole tile is one control: the look and the name. The actions sit over its top right corner. */
+.main {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-block);
+  background: var(--c-surface-raised);
+  color: var(--c-ink);
+  font: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.main:hover {
+  border-color: var(--c-ink-3);
+}
+
+.main:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.tile[data-risk="warn"] .main {
+  border-color: color-mix(in srgb, var(--c-advisory) 55%, var(--c-line-strong));
+}
+
+.tile[data-risk="block"] .main {
+  border-color: color-mix(in srgb, var(--c-warning) 60%, var(--c-line-strong));
+}
+
+.look {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 96px;
+  overflow: hidden;
+  background: var(--c-surface-2);
+}
+
+.look img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-4);
+  border-top: 1px solid var(--c-line);
+}
+
+.metaText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.name {
+  overflow: hidden;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.size {
+  color: var(--c-ink-3);
+  font-size: var(--fs-xs);
+}
+
+.alert {
+  display: flex;
+  margin-left: auto;
+  color: var(--c-advisory);
+}
+
+.alert[data-level="block"] {
+  color: var(--c-warning-ink);
+}
+
+.alert svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* Télécharger and Ouvrir à part: shown on hover and when a control of the tile has the keyboard focus. */
+.actions {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-2);
+  display: flex;
+  gap: var(--space-2);
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+
+.tile:hover .actions,
+.tile:focus-within .actions {
+  opacity: 1;
+}
+
+.action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-item);
+  background: var(--c-surface-raised);
+  box-shadow: var(--shadow-float);
+  color: var(--c-ink-body);
+  cursor: pointer;
+}
+
+.action:hover {
+  color: var(--c-ink);
+}
+
+.action:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 1px;
+}
+
+/* The paperclip and the count at the top of the mail. */
+@media (prefers-reduced-motion: reduce) {
+  .actions {
+    transition: none;
+  }
+}

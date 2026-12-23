@@ -1,0 +1,111 @@
+/* Repris de Plimail : où mène un lien, et les questions posées avant d’ouvrir ou d’enregistrer. */
+
+/* Icon colours by tone: a variable, so that no tone selector outweighs the plain `svg` rules below. */
+:where(.reasons li)[data-tone="signal"] {
+  --icon: var(--c-signal);
+}
+
+:where(.reasons li)[data-tone="advisory"] {
+  --icon: var(--c-advisory);
+}
+
+:where(.reasons li)[data-tone="warning"] {
+  --icon: var(--c-warning-ink);
+}
+
+/* Where a hovered or focused link goes, as a browser's status line, at the foot of the pane. */
+.status {
+  position: absolute;
+  bottom: var(--space-6);
+  left: var(--space-8);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  max-width: calc(100% - 2 * var(--space-8));
+  min-height: var(--size-control-sm);
+  padding: 0 var(--space-6);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-control);
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-float);
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+  pointer-events: none;
+}
+
+.status svg {
+  flex-shrink: 0;
+  color: var(--icon, currentColor);
+}
+
+.status[data-suspicious] {
+  --icon: var(--c-advisory);
+  border-color: var(--c-advisory);
+}
+
+.host {
+  flex-shrink: 0;
+  color: var(--c-ink-bright);
+  font-weight: var(--fw-semibold);
+}
+
+.rest {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.flag {
+  flex-shrink: 0;
+  color: var(--c-advisory);
+  font-weight: var(--fw-semibold);
+}
+
+/* The dialogs' extras: the reasons, the full address. */
+.reasons {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.reasons li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+  color: var(--c-ink);
+  font-size: var(--fs-md);
+  line-height: 1.5;
+}
+
+.reasons svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+  color: var(--icon, var(--c-advisory));
+}
+
+.urlLabel {
+  margin: 0 0 calc(-1 * var(--space-4));
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+}
+
+.url {
+  margin: 0;
+  padding: var(--space-4) var(--space-6);
+  border-radius: var(--radius-item);
+  background: var(--c-canvas);
+  color: var(--c-ink);
+  font:
+    var(--fs-sm) / 1.5 ui-monospace,
+    "SF Mono",
+    Menlo,
+    Consolas,
+    monospace;
+  overflow-wrap: anywhere;
+  max-height: 120px;
+  overflow-y: auto;
+}

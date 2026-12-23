@@ -1,0 +1,29 @@
+[package]
+name = "arcmail-transfer"
+description = "Import et export EML/MBOX"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-core.workspace = true
+base64.workspace = true
+blake3.workspace = true
+encoding_rs.workspace = true
+tempfile.workspace = true
+jiff.workspace = true
+# Une seule attente du disque par export.
+rustix = { version = "1.1.6", features = ["fs"] }
+thiserror.workspace = true
+tokio.workspace = true
+# Envoi et réimport de nombreux fichiers d'un coup. Version exacte : `zip::unstable` (lecture de
+# l'annuaire à mémoire constante) peut changer à chaque version.
+zip = { version = "=9.10.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+proptest.workspace = true

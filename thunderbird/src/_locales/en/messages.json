@@ -1,0 +1,152 @@
+{
+  "description": {
+    "message": "Search your Arcmail archive; results appear in Thunderbird's message list."
+  },
+  "resultsFolder": {
+    "message": "Search results"
+  },
+  "serverAddress": {
+    "message": "Server address"
+  },
+  "addressLocked": {
+    "message": "Set by your organisation."
+  },
+  "signIn": {
+    "message": "Sign in"
+  },
+  "signingIn": {
+    "message": "Signing in…"
+  },
+  "quickSearch": {
+    "message": "Search the archive"
+  },
+  "advancedSearch": {
+    "message": "Advanced search"
+  },
+  "search": {
+    "message": "Search"
+  },
+  "client": {
+    "message": "Client"
+  },
+  "from": {
+    "message": "From"
+  },
+  "to": {
+    "message": "To"
+  },
+  "dateFrom": {
+    "message": "From date"
+  },
+  "dateTo": {
+    "message": "To date"
+  },
+  "archive": {
+    "message": "Archive"
+  },
+  "folder": {
+    "message": "Folder"
+  },
+  "allArchives": {
+    "message": "All archives"
+  },
+  "allFolders": {
+    "message": "All folders"
+  },
+  "attachment": {
+    "message": "Has an attachment"
+  },
+  "searching": {
+    "message": "Searching…"
+  },
+  "noResult": {
+    "message": "No result."
+  },
+  "count": {
+    "message": "$1 shown of $2 found"
+  },
+  "duplicates": {
+    "message": "$1 not shown (same message identifier)."
+  },
+  "notImported": {
+    "message": "$1 could not be shown."
+  },
+  "partial": {
+    "message": "The index is being updated: results may be missing."
+  },
+  "more": {
+    "message": "Show more"
+  },
+  "stop": {
+    "message": "Stop"
+  },
+  "retry": {
+    "message": "Retry"
+  },
+  "clear": {
+    "message": "Clear results"
+  },
+  "restore": {
+    "message": "Restore to a folder"
+  },
+  "filterFolders": {
+    "message": "Folder name"
+  },
+  "restoring": {
+    "message": "Restoring… $1 of $2"
+  },
+  "restored": {
+    "message": "$1 of $2 restored."
+  },
+  "alreadyThere": {
+    "message": "$1 already in this folder."
+  },
+  "error_unreachable": {
+    "message": "Server unreachable."
+  },
+  "error_unauthorized": {
+    "message": "Session ended: sign in again."
+  },
+  "error_not_found": {
+    "message": "Message not found."
+  },
+  "error_refused": {
+    "message": "The server refused."
+  },
+  "error_incomplete": {
+    "message": "Incomplete download."
+  },
+  "error_no_local_folders": {
+    "message": "“Local Folders” is missing: add a mail account first."
+  },
+  "error_permission": {
+    "message": "Access to this address was not allowed."
+  },
+  "error_address": {
+    "message": "Invalid address."
+  },
+  "error_failed": {
+    "message": "It did not work."
+  },
+  "error_timeout": {
+    "message": "Thunderbird or the mail server does not answer: check the folder."
+  },
+  "chooseClient": {
+    "message": "Choose a client"
+  },
+  "error_no_client": {
+    "message": "Choose a client."
+  },
+  "openFolder": {
+    "message": "Results are in Local Folders, “Arcmail”."
+  },
+  "stagingFolder": {
+    "message": "Restoring"
+  },
+  "error_unverified": {
+    "message": "Arrival not verified. Nothing is lost: check the folder before trying again."
+  },
+  "error_copy_failed": {
+    "message": "Restoring failed. Nothing is lost."
+  }
+}

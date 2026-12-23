@@ -1,0 +1,140 @@
+/* Menus : surface relevée, rayon de 12 px, marge de 6 px, entrées de 9 px. */
+
+.popover {
+  min-width: 220px;
+  max-width: 320px;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-card);
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-float);
+  outline: none;
+}
+
+.menu {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  max-height: min(70vh, 560px);
+  overflow-y: auto;
+  outline: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+
+/* A popover whose whole content scrolls (a long menu under a filter field that stays on top). */
+.scrolls {
+  max-height: min(70vh, 560px);
+  padding-top: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+
+.stickyFilter {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: var(--space-2) 0;
+  background: var(--c-surface-2);
+}
+
+.stickyFilter .filter {
+  margin-bottom: 0;
+}
+
+/* Its menu grows with its items: the popover around it scrolls. */
+.menu.unbounded {
+  max-height: none;
+  overflow: visible;
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding: var(--density-row) var(--space-6);
+  border-radius: var(--radius-control);
+  color: var(--c-ink);
+  font-size: var(--fs-md);
+  cursor: pointer;
+  outline: none;
+}
+
+.item svg {
+  flex-shrink: 0;
+  color: var(--c-ink-2);
+}
+
+.item[data-focused] {
+  background: var(--c-line);
+}
+
+/* A destructive entry (Se déconnecter) in the app's red. */
+.itemDanger,
+.itemDanger svg {
+  color: var(--c-warning-ink);
+}
+
+.item[data-disabled] {
+  color: var(--c-ink-3);
+  cursor: default;
+}
+
+/* The global :focus-visible ring would box the whole menu; the focused item is marked by data-focused. */
+.popover:focus-visible,
+.menu:focus-visible,
+.item:focus-visible {
+  outline: none;
+}
+
+.itemText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.hint {
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+}
+
+.filter {
+  display: flex;
+  align-items: center;
+  height: var(--size-control);
+  margin-bottom: var(--space-2);
+  padding: 0 var(--space-6);
+  border-radius: var(--radius-control);
+  background: var(--c-canvas);
+  font-size: var(--fs-md);
+}
+
+.filterInput {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--c-ink);
+  font: var(--fs-md) var(--font-ui);
+  outline: none;
+}
+
+.filterInput::placeholder {
+  color: var(--c-ink-3);
+}
+
+.empty {
+  margin: 0;
+  padding: var(--space-4) var(--space-6);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.separator {
+  height: 1px;
+  margin: var(--space-2) var(--space-4);
+  background: var(--c-line-strong);
+}

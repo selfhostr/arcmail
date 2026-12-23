@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui" onLoad="OnRibbonLoad">
+  <ribbon>
+    <tabs>
+      <tab id="arcmailTab" label="Arcmail" keytip="Y">
+        <group id="arcmailSearch" label="Recherche dans l’archive">
+          <editBox id="arcmailQuery" label="Rechercher" sizeString="MMMMMMMMMMMMMMMMMMMM" onChange="OnQuickSearch"
+                   screentip="Tapez les mots puis Entrée" />
+          <dropDown id="arcmailClient" label="Client" sizeString="MMMMMMMMMMMMMMMMMMMM" getVisible="GetClientVisible"
+                    getItemCount="GetClientCount" getItemLabel="GetClientName" getSelectedItemIndex="GetClientIndex" onAction="OnClient" />
+          <labelControl id="arcmailStatus" getLabel="GetStatus" />
+        </group>
+        <group id="arcmailResults" label="Résultats">
+          <button id="arcmailAdvanced" label="Recherche avancée" size="large" imageMso="FindDialog" onAction="OnAdvanced" />
+          <button id="arcmailMore" label="Afficher plus" size="large" imageMso="TableRowsInsertBelowWord" onAction="OnMore"
+                  getEnabled="GetCanShowMore" />
+          <button id="arcmailRestore" label="Remettre dans un dossier" size="large" imageMso="MoveToFolder" onAction="OnRestore" />
+        </group>
+        <group id="arcmailArchive" label="Archive">
+          <button id="arcmailBrowse" label="Parcourir" size="large" getImage="GetLogo" onAction="OnBrowse" />
+          <button id="arcmailServer" label="Réglages" size="large" imageMso="ServerProperties" onAction="OnSettings" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>

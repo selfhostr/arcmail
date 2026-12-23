@@ -1,0 +1,152 @@
+{
+  "description": {
+    "message": "Chercher dans son archive Arcmail ; les résultats sont dans la liste des messages de Thunderbird."
+  },
+  "resultsFolder": {
+    "message": "Résultats de recherche"
+  },
+  "serverAddress": {
+    "message": "Adresse du serveur"
+  },
+  "addressLocked": {
+    "message": "Imposée par votre organisation."
+  },
+  "signIn": {
+    "message": "Se connecter"
+  },
+  "signingIn": {
+    "message": "Connexion…"
+  },
+  "quickSearch": {
+    "message": "Rechercher dans l’archive"
+  },
+  "advancedSearch": {
+    "message": "Recherche avancée"
+  },
+  "search": {
+    "message": "Rechercher"
+  },
+  "client": {
+    "message": "Client"
+  },
+  "from": {
+    "message": "De"
+  },
+  "to": {
+    "message": "À"
+  },
+  "dateFrom": {
+    "message": "Du"
+  },
+  "dateTo": {
+    "message": "Au"
+  },
+  "archive": {
+    "message": "Archive"
+  },
+  "folder": {
+    "message": "Dossier"
+  },
+  "allArchives": {
+    "message": "Toutes les archives"
+  },
+  "allFolders": {
+    "message": "Tous les dossiers"
+  },
+  "attachment": {
+    "message": "Avec pièce jointe"
+  },
+  "searching": {
+    "message": "Recherche…"
+  },
+  "noResult": {
+    "message": "Aucun résultat."
+  },
+  "count": {
+    "message": "$1 affichés sur $2 trouvés"
+  },
+  "duplicates": {
+    "message": "$1 non affichés (même identifiant de message)."
+  },
+  "notImported": {
+    "message": "$1 n’ont pas pu être affichés."
+  },
+  "partial": {
+    "message": "Index en cours de mise à jour : des résultats manquent peut-être."
+  },
+  "more": {
+    "message": "Afficher plus"
+  },
+  "stop": {
+    "message": "Arrêter"
+  },
+  "retry": {
+    "message": "Réessayer"
+  },
+  "clear": {
+    "message": "Vider les résultats"
+  },
+  "restore": {
+    "message": "Remettre dans un dossier"
+  },
+  "filterFolders": {
+    "message": "Nom du dossier"
+  },
+  "restoring": {
+    "message": "Remise… $1 sur $2"
+  },
+  "restored": {
+    "message": "$1 sur $2 remis."
+  },
+  "alreadyThere": {
+    "message": "$1 déjà dans ce dossier."
+  },
+  "error_unreachable": {
+    "message": "Serveur injoignable."
+  },
+  "error_unauthorized": {
+    "message": "Session terminée : reconnectez-vous."
+  },
+  "error_not_found": {
+    "message": "Message introuvable."
+  },
+  "error_refused": {
+    "message": "Le serveur a refusé."
+  },
+  "error_incomplete": {
+    "message": "Téléchargement incomplet."
+  },
+  "error_no_local_folders": {
+    "message": "« Dossiers locaux » manque : ajoutez d’abord un compte."
+  },
+  "error_permission": {
+    "message": "L’accès à cette adresse n’a pas été autorisé."
+  },
+  "error_address": {
+    "message": "Adresse invalide."
+  },
+  "error_failed": {
+    "message": "Cela n’a pas marché."
+  },
+  "error_timeout": {
+    "message": "Thunderbird ou le serveur de messagerie ne répond pas : vérifiez le dossier."
+  },
+  "chooseClient": {
+    "message": "Choisir un client"
+  },
+  "error_no_client": {
+    "message": "Choisissez un client."
+  },
+  "openFolder": {
+    "message": "Les résultats sont dans Dossiers locaux, « Arcmail »."
+  },
+  "stagingFolder": {
+    "message": "Remise en cours"
+  },
+  "error_unverified": {
+    "message": "Arrivée non vérifiée. Rien n’est perdu : regardez le dossier avant de recommencer."
+  },
+  "error_copy_failed": {
+    "message": "La remise a échoué. Rien n’est perdu."
+  }
+}

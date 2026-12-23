@@ -1,0 +1,425 @@
+/* Le volet de lecture de Plimail (ReadingPaneShell et ReadingPane), sans ce qu’une archive n’a pas. */
+
+/* The reading pane's frame and its empty state: with the first screen, while the pane's own code (ReadingPane.module.css) is still a lazy chunk. */
+.pane {
+  container: reading / inline-size;
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4);
+  padding: var(--space-12);
+}
+
+.actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.article {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: calc(var(--density-pane) - 4px);
+  min-height: 0;
+  padding: var(--density-pane) calc(var(--density-pane) + 8px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+
+.subject {
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  line-height: 1.3;
+}
+
+.sender {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) var(--space-6);
+}
+
+.who {
+  display: flex;
+  flex: 1 1 10rem;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.name {
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+}
+
+/* L'écart se met après le nom : quand l'adresse passe à la ligne, elle n'est pas en retrait. */
+.name > .address {
+  margin-right: var(--space-4);
+}
+
+.senderAddress {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--c-ink-3);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-regular, 400);
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
+}
+
+.meta,
+.date {
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+/* The recipients are as wide as they are, no wider (no gap before the mailbox chip or the time): the line wraps
+   under them before it squeezes them. */
+.meta {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.recipients {
+  user-select: text;
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: default;
+  outline: none;
+}
+
+.recipients[data-hovered] .recipientsFirst {
+  text-decoration: underline dotted var(--c-ink-3);
+  text-underline-offset: 3px;
+}
+
+.recipients[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.recipientsTo,
+.recipientsMore,
+.recipientsCount {
+  flex-shrink: 0;
+}
+
+.recipientsFirst {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.recipientsMore {
+  color: var(--c-ink);
+  font-weight: var(--fw-medium);
+}
+
+.metaLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.date {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* The theme and reaction buttons sit on the recipients line, after the date. */
+.tools {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-2);
+  margin: -6px 0;
+}
+
+/* The body: transparent, straight on the card, which takes the mail's theme. */
+.frame {
+  display: block;
+  flex-shrink: 0;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  /* The pane's scheme (the mail's theme), so that the page shows through instead of a canvas of its own. */
+  color-scheme: inherit;
+}
+
+/* WebKit : le cadre et les boutons posés sur ses liens (`LinkSpots.tsx`). */
+.linked {
+  position: relative;
+  flex-shrink: 0;
+  overflow: auto hidden;
+}
+
+.linkSpot {
+  position: absolute;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.linkSpot:focus-visible {
+  outline: 2px solid var(--c-ink-2);
+}
+
+.bodyState {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+
+.error {
+  margin: 0;
+  color: var(--c-warning-ink);
+  font-size: var(--fs-md);
+}
+
+/* The open mail: a card, its files under its own body. */
+.card {
+  display: flex;
+  flex-shrink: 0;
+  flex-direction: column;
+  gap: calc(var(--density-pane) - 4px);
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--c-selected-line);
+  border-radius: var(--radius-card);
+  background: var(--c-surface-raised);
+  /* The frame takes the mail's theme (data-scheme): its text follows, not the page's. */
+  color: var(--c-ink);
+  scroll-margin-top: var(--space-8);
+}
+
+.card:focus {
+  outline: none;
+}
+
+.card:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+/* Remote images blocked: a quiet band above the message, with its three choices. */
+.images {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-6);
+  padding: var(--space-2) var(--space-6);
+  border-radius: var(--radius-control);
+  background: var(--c-surface-2);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.imagesText {
+  display: inline-flex;
+  flex: 1 1 14rem;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--c-ink);
+}
+
+.imagesText > svg {
+  flex: none;
+  color: var(--c-ink-2);
+}
+
+/* The app's secondary button, one step smaller so the three choices share a line. */
+.imagesAction {
+  height: var(--size-control-sm);
+  padding: 0 var(--space-6);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+.find {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  margin: var(--space-2) var(--space-6) 0 auto;
+  width: fit-content;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-card);
+  background: var(--c-surface-raised);
+  box-shadow: var(--shadow-float);
+}
+
+.findInput {
+  width: 200px;
+  height: var(--size-control-sm);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--c-ink);
+  font: var(--fs-md) var(--font-ui);
+}
+
+.findCount {
+  min-width: 64px;
+  color: var(--c-ink-3);
+  font-size: var(--fs-sm);
+}
+
+@container reading (max-width: 480px) {
+  .article {
+    gap: var(--space-8);
+    padding: var(--space-8) var(--space-10);
+  }
+}
+
+/* Propre à Arcmail. */
+.address {
+  display: inline;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  user-select: text;
+}
+
+.address:hover {
+  text-decoration: underline dotted var(--c-ink-3);
+  text-underline-offset: 3px;
+}
+
+.address.recipientsFirst {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.recipientsMore {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.everyone {
+  outline: none;
+}
+
+.everyone ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: min(60vh, 420px);
+  margin: 0;
+  padding: var(--space-4);
+  overflow-y: auto;
+  list-style: none;
+  font-size: var(--fs-md);
+}
+
+.kind {
+  margin-right: var(--space-4);
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+}
+
+.jump {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: none;
+  color: var(--c-ink-2);
+  font: inherit;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+
+.iconLink {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--size-icon-button);
+  height: var(--size-icon-button);
+  border-radius: var(--radius-item);
+  color: var(--c-ink-2);
+}
+
+.iconLink:hover {
+  color: var(--c-ink);
+}
+
+.truncated {
+  margin: 0;
+  padding: var(--space-4) var(--space-6);
+  border-radius: var(--radius-control);
+  background: var(--c-surface-2);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.subject {
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Le sujet isolé défile avec le volet ; un texte très long ne pousse jamais la largeur. */
+.article > * {
+  min-width: 0;
+}
+
+.name {
+  overflow-wrap: anywhere;
+}
+
+.subject mark {
+  border-radius: 2px;
+  background: #ffe9a3;
+  color: #000;
+}

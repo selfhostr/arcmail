@@ -1,0 +1,68 @@
+import type { AttachmentKind } from '@arcmail/api';
+import { formatNumber } from '@arcmail/ui';
+
+const kinds: Record<AttachmentKind, string> = {
+  pdf: 'PDF',
+  document: 'Document',
+  spreadsheet: 'Tableur',
+  presentation: 'Présentation',
+  image: 'Image',
+  audio: 'Audio',
+  video: 'Vidéo',
+  archive: 'Archive compressée',
+  email: 'Message joint',
+  calendar: 'Invitation',
+  other: 'Autre',
+};
+
+export const t = {
+  search: 'Rechercher',
+  /** La touche qu'on lit sur le clavier : ⌘ chez Apple, Ctrl ailleurs (les deux marchent partout). */
+  get shortcut() {
+    return /Mac|iPhone|iPad/.test(navigator.userAgent) ? '⌘ K' : 'Ctrl K';
+  },
+  clear: 'Effacer la recherche',
+  openFilters: 'Filtres',
+  openFiltersCount: (n: number) => `Filtres, ${n} actif${n > 1 ? 's' : ''}`,
+  panel: 'Filtres de recherche',
+  title: 'Recherche avancée',
+  close: 'Fermer les filtres',
+  from: 'De',
+  to: 'À',
+  period: 'Période',
+  periods: {
+    any: 'Toutes les dates',
+    today: 'Aujourd’hui',
+    '7d': '7 jours',
+    '30d': '30 jours',
+    custom: 'Choisie',
+  },
+  after: 'Depuis le',
+  before: 'Jusqu’au',
+  attachment: 'Avec pièce jointe',
+  kind: 'Type de pièce',
+  anyKind: 'Tous les types',
+  kinds,
+  min: 'Taille minimale (Mo)',
+  max: 'Taille maximale (Mo)',
+  account: 'Compte',
+  allAccounts: 'Tous les comptes',
+  archive: 'Archive',
+  allArchives: 'Toutes les archives',
+  folder: 'Dossier',
+  allFolders: 'Tous les dossiers',
+  reset: 'Réinitialiser',
+  apply: 'Rechercher',
+  results: (n: number) => (n === 0 ? 'Aucun résultat' : `${formatNumber(n)} résultat${n > 1 ? 's' : ''}`),
+  searching: 'Recherche…',
+  incomplete: 'Index en cours de mise à jour : des résultats manquent peut-être.',
+  sort: 'Trier',
+  sorts: { relevance: 'Pertinence', newest: 'Plus récents', oldest: 'Plus anciens' },
+  exportResults: 'Exporter les résultats',
+  resultsLabel: 'les résultats',
+  noResults: 'Aucun résultat',
+  noResultsHint: 'Essayez d’autres mots ou retirez un filtre.',
+  prompt: 'Rechercher dans les archives',
+  promptHint: 'Des mots, "une expression", -un mot exclu, un préfixe*.',
+  error: 'La recherche a échoué.',
+};

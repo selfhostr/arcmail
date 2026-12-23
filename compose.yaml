@@ -1,0 +1,33 @@
+# Aucune variable obligatoire : les réglages se font par l'API ou la ligne de commande.
+# Les ports ne sont ouverts que sur la machine ; placer un relais TLS devant (docs/installation.md).
+name: arcmail
+
+services:
+  arcmail:
+    image: ghcr.io/selfhostr/arcmail:latest # ou codefloe.com/selfhostr/arcmail:latest
+    build: . # seulement pour `docker compose build`
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8484:8484" # consultation
+      - "127.0.0.1:8485:8485" # administration : VPN ou filtre, jamais ouverte à tous
+    volumes:
+      - data:/data
+      # Facultatif : destination des sauvegardes, de préférence sur un autre disque.
+      # - backups:/backups
+    # Fuseau de la fenêtre d'entretien quotidienne (UTC sinon).
+    # environment:
+    #   TZ: Europe/Zurich
+    # Bornes larges contre un emballement ; voir docs/installation.md pour les relever.
+    mem_limit: 4g
+    pids_limit: 2048
+    # Laisse finir les requêtes en cours puis fermer le moteur.
+    stop_grace_period: 60s
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  data:
+    name: arcmail-data
+  # backups:
+  #   name: arcmail-backups

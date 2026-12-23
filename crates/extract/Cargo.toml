@@ -1,0 +1,31 @@
+[package]
+name = "arcmail-extract"
+description = "Extraction du texte des pièces jointes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+calamine.workspace = true
+encoding_rs.workspace = true
+mail-parser.workspace = true
+pdf-extract.workspace = true
+quick-xml = { workspace = true, features = ["escape-html"] }
+zip.workspace = true
+# Conteneurs OLE2 (doc, xls, ppt, msg, Office chiffré). MIT.
+cfb = "0.17.0"
+# setrlimit sans `unsafe` dans le sous-processus. Apache-2.0 OR MIT.
+rustix = { version = "1.1.6", features = ["process"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# Sans harnais : le binaire de test se relance lui-même comme sous-processus d'extraction.
+[[test]]
+name = "worker"
+harness = false

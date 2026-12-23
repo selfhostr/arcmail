@@ -1,0 +1,165 @@
+/* La page Réglages : des colonnes qui se rangent selon la largeur, un réglage par ligne. */
+.screen {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 40px;
+  min-height: 0;
+  padding: 24px;
+  overflow: auto;
+  box-sizing: border-box;
+}
+
+.screen h2 {
+  margin: 0 0 6px;
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.01em;
+}
+
+.centre {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+}
+
+.columns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 40px 56px;
+}
+
+.columns > section {
+  flex: 1 1 400px;
+  min-width: 0;
+}
+
+.advanced summary {
+  width: fit-content;
+  padding: 6px 0;
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  cursor: pointer;
+}
+
+.advanced[open] summary {
+  margin-bottom: 16px;
+}
+
+/* Libellé et champ sur une ligne ; seule l'erreur passe dessous. */
+.line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0 16px;
+  min-height: 54px;
+  border-bottom: 1px solid var(--c-line);
+  font-size: var(--fs-lg);
+}
+
+.label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.control,
+.typed,
+.hours {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.control {
+  padding: 6px 0;
+}
+
+.saved {
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+}
+
+.error {
+  grid-column: 1 / -1;
+  margin: 0 0 8px;
+  color: var(--c-warning-ink);
+  font-size: var(--fs-md);
+  text-align: right;
+}
+
+.select {
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-item);
+  background: var(--c-surface-raised);
+  color: var(--c-ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.control input.text {
+  width: 184px;
+  height: 34px;
+}
+
+.control input.short {
+  width: 150px;
+}
+
+.control input.number {
+  width: 96px;
+  height: 34px;
+}
+
+.control [aria-invalid="true"] {
+  border-color: var(--c-warning);
+}
+
+.check {
+  composes: check from "../../shell/check.module.css";
+}
+
+.users {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.users ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.usersHead {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-6);
+}
+
+.usersSearch {
+  flex: 1;
+}
+
+.user {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.sub {
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+}
+
+.tag {
+  margin-left: var(--space-4);
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+}

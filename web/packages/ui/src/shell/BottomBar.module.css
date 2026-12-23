@@ -1,0 +1,125 @@
+/* One line while everything fits; in a narrow column the apps go on a second line instead of over the bell. */
+.bar {
+  container-type: inline-size;
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-content: center;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--size-bottom-bar);
+  box-sizing: border-box;
+  padding: var(--space-4);
+  border-top: 1px solid var(--c-line);
+}
+
+.who {
+  display: flex;
+  flex: 0 0 auto;
+  max-width: 100%;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+}
+
+.profile {
+  display: flex;
+  border: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  height: calc(var(--size-primary-button) - 4px);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-control);
+  color: var(--c-ink);
+  font: var(--fw-medium) var(--fs-md) var(--font-ui);
+  text-decoration: none;
+  outline: none;
+}
+
+.profile[data-hovered] {
+  color: var(--c-ink);
+  background: var(--c-surface);
+}
+
+.profile[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.avatar {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: var(--size-avatar);
+  height: var(--size-avatar);
+  border-radius: var(--radius-round);
+  background: var(--c-line-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+}
+
+.name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Des icônes qui se partagent la ligne ne laissent pas de place au nom : l'initiale seule. */
+.who:has(+ [data-bell]) .name,
+.bar:has([data-crowded]) .name {
+  display: none;
+}
+
+/* Very narrow: the initial alone. */
+@container (max-width: 200px) {
+  .name {
+    display: none;
+  }
+}
+
+.apps {
+  flex: 1 0 auto;
+  display: flex;
+  gap: var(--space-2);
+  justify-content: flex-end;
+  max-width: 250px;
+  margin-left: auto;
+}
+
+/* Quatre icônes ou plus se répartissent sur la largeur, comme dans Plimail. */
+.apps[data-crowded] {
+  justify-content: space-between;
+}
+
+/* The compact column (Shell.module.css): the profile and the apps stack as icons. */
+:global([data-compact]) .bar {
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: center;
+  height: auto;
+  padding: var(--space-4) 0;
+  gap: var(--space-2);
+}
+
+:global([data-compact]) .name {
+  display: none;
+}
+
+:global([data-compact]) .profile {
+  flex: none;
+  justify-content: center;
+}
+
+:global([data-compact]) .apps {
+  flex-direction: column;
+  flex: none;
+  align-items: center;
+  margin-left: 0;
+}

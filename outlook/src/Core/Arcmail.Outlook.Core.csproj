@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Tout ce qui se vérifie sans Windows. netstandard2.0 : chargé par le complément (.NET 4.8) et par les essais. -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+  </PropertyGroup>
+</Project>

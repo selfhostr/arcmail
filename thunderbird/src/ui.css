@@ -1,0 +1,69 @@
+/* Couleurs et tailles d'Arcmail ; le thème suit celui du système, comme Thunderbird. */
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --field: #f3f4f6;
+  --line: #d9dce1;
+  --text: #16191f;
+  --muted: #5d6470;
+  --accent: #16191f;
+  --on-accent: #ffffff;
+  --danger: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #07080a;
+    --field: #111419;
+    --line: #262b33;
+    --text: #eceef1;
+    --muted: #949ba6;
+    --accent: #eceef1;
+    --on-accent: #07080a;
+    --danger: #ff8a80;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 Inter, system-ui, sans-serif;
+  display: flex;
+  flex-direction: column;
+}
+[hidden] { display: none !important; }
+main { flex: 1; overflow: auto; padding: 14px; }
+form { display: grid; gap: 10px; }
+body.tab main { width: 100%; max-width: 440px; margin: 48px auto 0; }
+label { display: grid; gap: 3px; color: var(--muted); font-size: 12px; }
+label.check { display: flex; align-items: center; gap: 8px; }
+input, select, button {
+  font: inherit;
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+  padding: 7px 10px;
+  min-width: 0;
+}
+input[type="checkbox"] { margin: 0; accent-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+button { cursor: pointer; background: transparent; }
+button:hover:not(:disabled) { background: var(--field); }
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--accent); opacity: 0.9; }
+button.icon { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; flex: none; }
+.row { display: flex; gap: 8px; align-items: center; }
+.row > .grow { flex: 1; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.status { display: grid; gap: 8px; margin-top: 16px; }
+.count { font-variant-numeric: tabular-nums; }
+.note { color: var(--muted); font-size: 12px; }
+.error { color: var(--danger); }
+progress { width: 100%; height: 4px; accent-color: var(--accent); }
+footer { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-top: 1px solid var(--line); color: var(--muted); }
+footer .grow { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folders { list-style: none; margin: 8px 0; padding: 0; }
+.folders button { display: block; width: 100%; text-align: left; border-color: transparent; }
+.folders .account { color: var(--muted); padding: 10px 10px 4px; font-size: 12px; }

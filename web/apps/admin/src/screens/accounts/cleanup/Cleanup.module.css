@@ -1,0 +1,32 @@
+.value,
+.count,
+.size {
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.size {
+  min-width: 70px;
+}
+
+.reasons {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Un simple emballage de lignes : sans la marge que la fenêtre donne à ce qui n'est pas une ligne. */
+div.after.after {
+  margin: 0;
+  border-top: 1px solid var(--c-line);
+}
+
+.after > :last-child {
+  border-bottom: 0;
+}
+
+.after:empty {
+  display: none;
+}

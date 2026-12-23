@@ -1,0 +1,29 @@
+[package]
+name = "arcmail-meta"
+description = "Métadonnées SQLite d'un client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-core.workspace = true
+jiff.workspace = true
+rusqlite = { workspace = true, features = ["backup", "fallible_uint", "hooks"] }
+# Place libre avant la copie qui précède une migration. Déjà utilisée par arcmail-engine.
+rustix = { version = "1.1.6", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# Banc `load::disk` seulement : une vraie connexion à chronométrer pendant l'ingestion.
+arcmail-control.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

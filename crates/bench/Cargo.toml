@@ -1,0 +1,25 @@
+[package]
+name = "arcmail-bench"
+description = "Benchmarks de compression et de déduplication"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-testkit.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+clap.workspace = true
+mail-parser.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]

@@ -1,0 +1,17 @@
+[package]
+name = "arcmail-testkit"
+description = "Générateur de messages de test"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-core.workspace = true
+base64.workspace = true
+
+[dev-dependencies]

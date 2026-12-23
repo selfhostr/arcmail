@@ -1,0 +1,500 @@
+/* La page Clients : liste, boîtes et utilisateurs côte à côte, un filet entre chaque, sur toute la largeur. */
+.screen {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.screen ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.list {
+  display: flex;
+  flex: 0 0 clamp(264px, 20%, 288px);
+  flex-direction: column;
+  gap: var(--space-6);
+  min-height: 0;
+  padding: var(--space-8) var(--space-6);
+  border-right: 1px solid var(--c-line);
+  box-sizing: border-box;
+}
+
+.listHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.listHead input,
+.boxSearch,
+.userSearch {
+  height: 34px;
+}
+
+.listScroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.listScroll ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.client,
+.person {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  width: 100%;
+  box-sizing: border-box;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink);
+  font: inherit;
+  font-size: var(--fs-lg);
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.client {
+  padding: 9px 12px;
+}
+
+.client:hover,
+.person:hover {
+  background: var(--c-surface-2);
+}
+
+.client[aria-current="page"],
+.person[aria-pressed="true"] {
+  background: var(--c-selected);
+}
+
+.clientText,
+.boxText {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.name {
+  overflow: hidden;
+  font-weight: var(--fw-semibold);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sub {
+  overflow: hidden;
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dot {
+  flex-shrink: 0;
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-round);
+  background: var(--c-ink-3);
+}
+
+.dot[data-tone="ok"] {
+  background: var(--c-signal);
+}
+
+.dot[data-tone="busy"] {
+  background: var(--c-info);
+}
+
+.dot[data-tone="warn"] {
+  background: var(--c-advisory);
+}
+
+.dot[data-tone="bad"] {
+  background: var(--c-warning);
+}
+
+.abandoned {
+  margin-top: var(--space-8);
+  padding: 0 var(--space-6);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.abandoned li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding-top: var(--space-6);
+}
+
+.quiet {
+  margin: 0;
+  padding: var(--space-6);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.pane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.centre {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-16) 0;
+}
+
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 24px 16px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.02em;
+}
+
+.figures {
+  margin-left: 6px;
+  color: var(--c-ink-2);
+  font-size: var(--fs-lg);
+  font-variant-numeric: tabular-nums;
+}
+
+.headActions,
+.buttons {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.headActions {
+  margin-left: auto;
+}
+
+.body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.boxes {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  padding: var(--space-4) var(--space-6);
+  overflow: auto;
+}
+
+.boxSearch {
+  flex-shrink: 0;
+  max-width: 320px;
+  margin: var(--space-2) 0 var(--space-4);
+}
+
+.noRole {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-6);
+  padding: var(--space-6);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--fs-lg);
+  font-variant-numeric: tabular-nums;
+}
+
+.table th,
+.table td {
+  padding: 0 12px 0 0;
+  border-bottom: 1px solid var(--c-line);
+  font-weight: var(--fw-regular);
+  text-align: left;
+}
+
+.table th:first-child,
+.table td:first-child {
+  padding-left: 12px;
+}
+
+.table thead th {
+  position: sticky;
+  top: calc(-1 * var(--space-4));
+  z-index: 1;
+  height: 36px;
+  background: var(--c-canvas);
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+}
+
+.table tbody tr:hover > * {
+  background: var(--c-surface-raised);
+}
+
+.table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+
+.colBox {
+  width: 28%;
+}
+
+.colCopy {
+  width: 23%;
+}
+
+.table .number {
+  width: 9%;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.table .colWho {
+  width: 26%;
+  padding-left: 20px;
+}
+
+.colMenu {
+  width: 40px;
+}
+
+.whoHead {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.boxName {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 58px;
+}
+
+.unfold {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 24px;
+  height: 32px;
+  margin: 0 -5px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--c-ink);
+  cursor: pointer;
+}
+
+.unfold svg {
+  width: 14px;
+  height: 14px;
+}
+
+.unfold[aria-expanded="true"] svg {
+  transform: rotate(90deg);
+}
+
+.sub2 {
+  color: var(--c-ink-2);
+}
+
+.archive {
+  min-height: 42px;
+  padding: 0 0 0 24px;
+  border: 0;
+  background: transparent;
+  color: var(--c-ink-soft);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+/* Sans rôle chez le client, le nom n'ouvre rien. */
+span.archive {
+  display: inline-block;
+  line-height: 42px;
+  cursor: default;
+}
+
+button.archive:hover {
+  color: var(--c-ink-bright);
+  text-decoration: underline;
+}
+
+.copy {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.when {
+  color: var(--c-ink-soft);
+}
+
+.problem {
+  min-height: 32px;
+  white-space: nowrap;
+  padding: 4px 11px;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: color-mix(in srgb, var(--c-warning) 12%, transparent);
+  color: var(--c-warning-ink);
+  font: inherit;
+  font-weight: var(--fw-semibold);
+  text-align: left;
+  cursor: pointer;
+}
+
+.problem[data-tone="warn"] {
+  background: color-mix(in srgb, var(--c-advisory) 12%, transparent);
+  color: var(--c-advisory);
+}
+
+.problem[data-tone="muted"] {
+  background: var(--c-surface-2);
+  color: var(--c-ink-soft);
+}
+
+.problem:hover {
+  text-decoration: underline;
+}
+
+.who {
+  display: block;
+  /* « Administrateurs seulement » tient sur une ligne ; une longue liste passe à la suivante. */
+  min-width: 25ch;
+  color: var(--c-ink-soft);
+}
+
+.grant {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  color: var(--c-ink-2);
+  cursor: pointer;
+}
+
+.grant[data-on] {
+  color: var(--c-ink);
+}
+
+.people {
+  display: flex;
+  flex: 0 0 clamp(280px, 24%, 340px);
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 0;
+  padding: var(--space-4) var(--space-6);
+  border-left: 1px solid var(--c-line);
+  box-sizing: border-box;
+}
+
+.peopleHead {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  height: 36px;
+  padding-left: 12px;
+}
+
+.peopleHead h2 {
+  margin: 0;
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-regular);
+}
+
+.peopleHead span {
+  display: flex;
+  align-items: center;
+}
+
+.userSearch {
+  flex-shrink: 0;
+}
+
+.peopleScroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.person {
+  min-height: 58px;
+  padding: 0 12px;
+}
+
+.avatar {
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-round);
+  background: var(--c-line-strong);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+}
+
+.personActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: var(--space-4) 0 14px 12px;
+}
+
+.foot {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4) 36px;
+  padding: 14px 24px;
+  border-top: 1px solid var(--c-line);
+}
+
+.spring {
+  flex: 1;
+}
+
+.labelled {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  color: var(--c-ink);
+  font-size: var(--fs-md);
+}

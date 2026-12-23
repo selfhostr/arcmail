@@ -1,0 +1,526 @@
+.app {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--c-canvas);
+  color: var(--c-ink);
+  font-family: var(--font-ui);
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  flex-shrink: 0;
+  width: var(--size-sidebar);
+  border-right: 1px solid var(--c-line);
+}
+
+.sidebar[data-gliding] {
+  transition: width var(--motion-slow) var(--motion-standard);
+}
+
+/* While it glides, the labels stay on one line (the column clips them) instead of wrapping as it narrows. */
+.sidebar[data-gliding] .top {
+  overflow-x: hidden;
+  white-space: nowrap;
+}
+
+/* A narrow window: the folded column, and the full one laid over the page (z-index under the compose windows'
+   30, over the panes' 20) with a scrim that closes it. */
+.sidebar[data-overlay] {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 26;
+  background: var(--c-canvas);
+  box-shadow: var(--shadow-float);
+}
+
+.railSpace {
+  flex-shrink: 0;
+  border-right: 1px solid var(--c-line);
+}
+
+.scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  background: var(--shadow-scrim);
+  animation: scrim-in var(--motion-base) var(--motion-standard);
+}
+
+@keyframes scrim-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.menu {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  margin: var(--space-4) 0 0 calc(var(--space-4) + var(--space-1));
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink-2);
+  cursor: pointer;
+  outline: none;
+}
+
+.menu:hover,
+.menu[aria-expanded="true"] {
+  background: var(--c-surface);
+  color: var(--c-ink);
+}
+
+.menu:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.handle {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  z-index: 10;
+  width: 6px;
+  cursor: col-resize;
+  outline: none;
+  touch-action: none;
+}
+
+.handle:hover,
+.handle:focus-visible,
+.handle:active {
+  background: var(--c-line-strong);
+}
+
+/* Compact: the column keeps only icons. Labels, badges, the account trees and the agenda panel go; the
+   links stay as icon buttons and every one still has its name for assistive technology. */
+.sidebar[data-compact] .top {
+  align-items: center;
+  padding-inline: var(--space-4);
+}
+
+.sidebar[data-compact] .top > div,
+.sidebar[data-compact] .top > section,
+.sidebar[data-compact] .top > fieldset,
+.sidebar[data-compact] .top > p,
+.sidebar[data-compact] .top > ul,
+.sidebar[data-compact] .top nav > section,
+.sidebar[data-compact] .top nav > div:not([data-chips]),
+.sidebar[data-compact] .top nav > p,
+.sidebar[data-compact] .top nav > button {
+  display: none;
+}
+
+.sidebar[data-compact] .top a:not([data-chip]) {
+  justify-content: center;
+  width: 40px;
+  padding: 0;
+}
+
+.sidebar[data-compact] .top a:not([data-chip]) > span,
+.sidebar[data-compact] .top a > [role="status"] {
+  display: none;
+}
+
+/* Écrire folded: a round button of the same 32px as the account chips below it, its icon centred on the
+   same axis (the button is inline-flex, so without justify-content the icon sits at the left edge). */
+.sidebar[data-compact] .top > button {
+  justify-content: center;
+  width: 32px;
+  min-width: 0;
+  height: 32px;
+  padding: 0;
+  border-radius: var(--radius-round);
+  overflow: hidden;
+  font-size: 0;
+  gap: 0;
+}
+
+.sidebar[data-compact] .hideCompact {
+  display: none;
+}
+
+.top {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-1);
+  position: relative;
+  min-height: 0;
+  padding: calc(var(--density-pane) - 8px) var(--space-6);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.primary {
+  flex-shrink: 0;
+  margin-bottom: var(--space-4);
+}
+
+.spacer {
+  flex-shrink: 0;
+  height: var(--space-4);
+}
+
+.main {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.account {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-4);
+  width: 100%;
+  height: var(--size-account-row);
+  padding: 0 var(--space-6) 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink);
+  font: var(--fw-medium) var(--fs-md) var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+}
+
+.account[data-hovered] {
+  background: var(--c-surface);
+}
+
+.account[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.chevron {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  margin-left: calc(var(--space-2) * -1);
+  color: var(--c-ink-3);
+  transition: transform var(--motion-fast, 120ms) var(--motion-standard, ease);
+}
+
+.chevronClosed {
+  transform: rotate(-90deg);
+}
+
+.favorites {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: var(--space-4);
+}
+
+.favoritesTitle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  padding: var(--space-2) var(--space-6);
+  border: 0;
+  background: none;
+  color: var(--c-ink-3);
+  font: var(--fw-medium) var(--fs-sm) var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.favHolding {
+  border-radius: var(--radius-item);
+  outline: 2px dashed var(--c-primary);
+  outline-offset: -2px;
+}
+
+.favEmpty {
+  border-radius: var(--radius-item);
+  outline: 1px dashed var(--c-ink-3);
+  outline-offset: -1px;
+}
+
+.favHint {
+  margin: 0;
+  padding: var(--space-2) var(--space-6) var(--space-2);
+  color: var(--c-ink-3);
+  font: var(--fs-sm) var(--font-ui);
+}
+
+/* The gap a dragged folder or favorite would go into: a line above or below the row. Display order only. */
+.placeBefore {
+  border-radius: 0;
+  box-shadow: inset 0 2px 0 0 var(--c-ink);
+}
+
+.placeAfter {
+  border-radius: 0;
+  box-shadow: inset 0 -2px 0 0 var(--c-ink);
+}
+
+.accountName {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.accountCount {
+  color: var(--c-ink-2);
+  font-weight: var(--fw-regular);
+}
+
+.folders {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-bottom: var(--space-2);
+  /* One step in from the account, whose arrow is the column at 0: a top-level folder's arrow is the next one. */
+  padding-left: var(--space-10);
+}
+
+.note {
+  margin: var(--space-2) var(--space-6);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.skeletonRow {
+  display: flex;
+  align-items: center;
+  height: var(--size-account-row);
+  padding: 0 var(--space-6);
+}
+
+.back {
+  height: var(--size-primary-button);
+  margin-bottom: var(--space-4);
+  color: var(--c-ink);
+}
+
+/* The Agenda mockup leaves 16 px under the button, the Main one 10. */
+.primaryAgenda {
+  margin-bottom: var(--space-8);
+}
+
+/* A folder's row: its arrow (or the empty place of one), then its icon and name. A subfolder's row steps in by
+   --space-10 per level (MailNav.tsx), arrow included, so a level's arrow sits under its parent's icon and the
+   row's background (the folder being read, a drop) takes the arrow in with the rest. */
+.folderRow {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--radius-item);
+}
+
+.folderRowActive {
+  background: var(--c-line);
+}
+
+/* The accounts' arrow (.chevron), centred in its square: it has no row margin to pull it left here. */
+.fold .chevron {
+  margin-left: 0;
+}
+
+.fold {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: var(--size-nav-item);
+  height: var(--size-nav-item);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--c-ink-3);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  outline: none;
+}
+
+.fold[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+}
+
+/* The arrow's target, as tall as the row and 24 px wide; a folder without subfolders keeps the place empty, so
+   siblings have their icons in one column. */
+.folderRow > .fold,
+.foldSpace {
+  flex-shrink: 0;
+  width: var(--space-12);
+}
+
+/* A folder being dragged (screens/mail/folderMove.ts): the places that would refuse it are greyed, the one
+   under the pointer is lit like a message drop, and the dragged row itself fades. */
+.dropNo {
+  opacity: 0.4;
+}
+
+.dropOver {
+  border-radius: var(--radius-item);
+  background: var(--c-selected);
+  box-shadow: inset 0 0 0 1px var(--c-selected-line);
+}
+
+.dragSource {
+  opacity: 0.5;
+}
+
+.folderLink {
+  flex: 1;
+  min-width: 0;
+}
+
+/* A folder's row with its "…" menu and drop target (screens/mail/FolderNav.tsx) takes the rest of the line. */
+.folderRow > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.noselect {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  height: var(--size-nav-item);
+  padding: 0 var(--space-6);
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink-3);
+  font: var(--fw-regular) var(--fs-md) var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+}
+
+.noselect[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.noselectLabel {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* The row carries the background of the folder being read, so its link does not draw a second one. */
+.folderRowActive .folderLink {
+  background: transparent;
+}
+
+/* In a row the icon follows the arrow's column: the row, not the link, starts at the arrow. */
+.folderRow .folderLink,
+.folderRow .noselect {
+  padding-left: 0;
+}
+
+/* "Dossiers masqués (n)": folded under an account's folders, to find a hidden folder again. */
+.hiddenGroup {
+  margin-top: var(--space-2);
+}
+
+.hiddenToggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  height: var(--size-nav-item);
+  padding: 0 var(--space-6);
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink-3);
+  font: var(--fw-regular) var(--fs-sm) var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+}
+
+.hiddenToggle[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+/* The folded column's mailboxes: a round chip each, under the app icons. */
+.chips {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--c-line);
+}
+
+.chip {
+  position: relative;
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-round);
+  font: var(--fw-semibold) var(--fs-sm) var(--font-ui);
+  text-decoration: none;
+  outline: none;
+}
+
+.chip[data-hovered] {
+  filter: brightness(1.08);
+}
+
+.chip[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.chipActive {
+  box-shadow:
+    0 0 0 2px var(--c-canvas),
+    0 0 0 4px var(--c-ink);
+}
+
+.chipMark {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid var(--c-canvas);
+  border-radius: 50%;
+  box-sizing: content-box;
+  background: var(--c-ink);
+}
+
+.chipError {
+  background: var(--c-warning);
+}
+
+.chipAll {
+  background: var(--c-surface);
+  color: var(--c-ink);
+}

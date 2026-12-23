@@ -1,0 +1,22 @@
+[package]
+name = "arcmail-search"
+description = "Index de recherche Tantivy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-core.workspace = true
+tantivy.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+# Tantivy écrit ses avertissements par `log` : l'essai des fusions les compte.
+log = "0.4.35"
+tempfile.workspace = true

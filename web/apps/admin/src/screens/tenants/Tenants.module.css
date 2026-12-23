@@ -1,0 +1,56 @@
+.checkLine {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.text {
+  margin: 0;
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.statement {
+  margin: 0;
+  color: var(--c-ink);
+  font-size: var(--fs-md);
+  line-height: 1.5;
+}
+
+.blocked {
+  color: var(--c-warning-ink);
+  font-size: var(--fs-md);
+  line-height: 1.5;
+}
+
+.blocked p {
+  margin: 0;
+}
+
+.blocked ul,
+.lines ul {
+  margin: var(--space-2) 0 0;
+  padding-left: var(--space-10);
+}
+
+.lines {
+  font-size: var(--fs-md);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.lines h3 {
+  margin: 0;
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+}
+
+.detail {
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.detail summary {
+  cursor: pointer;
+}

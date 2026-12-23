@@ -1,0 +1,69 @@
+[package]
+name = "arcmail-api"
+description = "API REST d'Arcmail (axum)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-control.workspace = true
+arcmail-core.workspace = true
+arcmail-engine.workspace = true
+# Pour le seul binaire de test `arcmail-api-test-worker` (un binaire ne voit pas les dev-dependencies).
+arcmail-extract.workspace = true
+# Erreurs IMAP à traduire et filtre du journal : le moteur ne les réexporte pas.
+arcmail-imap.workspace = true
+arcmail-journal.workspace = true
+# Découpage d'un message à l'affichage : en-têtes et pièces.
+arcmail-mime = { workspace = true }
+# Nettoyage et page d'un corps de mail.
+arcmail-render = { path = "../render" }
+# Extraction des lots reçus.
+arcmail-transfer.workspace = true
+axum.workspace = true
+futures.workspace = true
+jiff.workspace = true
+# Code QR de la double authentification, dessiné sur le serveur (MIT, sans dépendance).
+qrcodegen = "1.8.0"
+# Jetons de téléchargement.
+rand.workspace = true
+# Espace libre avant et pendant un transfert.
+rustix = { version = "1.1.6", features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io", "rt"] }
+tower-http = { workspace = true, features = ["catch-panic", "cors", "fs"] }
+tracing.workspace = true
+utoipa.workspace = true
+# Une route déclarée une seule fois : elle est à la fois servie et décrite.
+utoipa-axum = "0.3.0"
+# L'export est un dossier avec manifeste : il part en une archive.
+zip.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+# Le serveur IMAP factice des essais vient d'arcmail-imap, comme les options de rcgen.
+base64.workspace = true
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-rustls.workspace = true
+# Les codes TOTP, calculés sans le code du serveur.
+data-encoding = "2.11.1"
+hmac = "0.13.0"
+sha1 = "0.11.0"
+
+[[bin]]
+name = "arcmail-api-test-worker"
+path = "tests/worker/main.rs"
+test = false
+doc = false
+
+[[test]]
+name = "api"
+path = "tests/api/main.rs"

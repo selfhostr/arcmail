@@ -1,0 +1,48 @@
+.line {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--c-ink-2);
+  cursor: help;
+}
+
+.btn[data-hovered],
+.btn[aria-expanded="true"] {
+  color: var(--c-ink);
+}
+
+.btn[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 1px;
+}
+
+.pop {
+  max-width: 300px;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-card);
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-float);
+  color: var(--c-ink);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+}

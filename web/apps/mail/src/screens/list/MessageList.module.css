@@ -1,0 +1,311 @@
+/* The message list of apps/web/e2e/mockups/Main.dc.html: rows of 32 + text columns, day headings, one row per message. */
+
+.scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 0 var(--space-4);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+
+.inner {
+  position: relative;
+  width: 100%;
+}
+
+.item {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+}
+
+.day {
+  margin: 0;
+  padding: var(--space-4) var(--space-8) var(--space-2);
+  color: var(--c-ink-3);
+  font-size: var(--fs-sm);
+}
+
+.row {
+  position: relative;
+  /* Shift click picks a range of rows: it must not also select the text between them. */
+  user-select: none;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: var(--space-6);
+  padding: var(--density-row) var(--space-8);
+  border-radius: var(--radius-block);
+  color: var(--c-ink-2);
+}
+
+.row[data-selected] {
+  background: var(--c-selected);
+  box-shadow: inset 0 0 0 1px var(--c-selected-line);
+}
+
+.fav {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  overflow: hidden;
+  border-radius: var(--radius-round);
+  background: var(--c-line-strong);
+  color: var(--c-ink);
+}
+
+/* The favicon is the circle: it fills it and the circle clips it. The circle's own fill goes, so that no grey
+   rim shows around the anti-aliased edge, in either theme. */
+.fav:has(.favImg) {
+  background: transparent;
+}
+
+.favImg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-round);
+  background: var(--c-line-strong);
+  object-fit: cover;
+}
+
+.text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fromLine {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+/* Le nom d'abord ; l'adresse prend ce qui reste, et passe à la ligne cachée quand il reste trop peu. */
+.sender {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  min-width: 0;
+  height: 1.5em;
+  overflow: hidden;
+  font-size: var(--fs-md);
+  line-height: 1.5em;
+}
+
+.address {
+  flex: 1 1 6em;
+  min-width: 0;
+  margin-left: var(--space-4);
+  overflow: hidden;
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-regular);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* The sender is the row's link; it covers the whole row, under the star. */
+.link {
+  /* Ne cède rien à l'adresse : un retrait d'une fraction de pixel suffit à couper le nom par « … ». */
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--c-ink);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-regular);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  text-decoration: none;
+  outline: none;
+}
+
+.link:hover {
+  color: var(--c-ink);
+}
+
+.link::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-block);
+  cursor: pointer;
+}
+
+/* No frame around the row, nor the browser's around the name: the open row's background says where the reader is.
+   A row that has the keyboard and is not open (j, k) gets a 2 px bar on its left edge, between the corners. */
+.link:focus-visible {
+  outline: none;
+}
+
+.row:not([data-selected]) .link:focus-visible::after {
+  background:
+    linear-gradient(var(--c-primary), var(--c-primary)) 0 50% / 2px calc(100% - 2 * var(--radius-block))
+    no-repeat;
+}
+
+.subject {
+  overflow: hidden;
+  color: var(--c-ink-soft);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-regular);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.subjectLine {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.subjectLine .subject {
+  flex: 1;
+  min-width: 0;
+}
+
+.account {
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.marks {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--c-ink-3);
+}
+
+.marks > span {
+  display: flex;
+  align-items: center;
+}
+
+.time {
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+.state,
+.more {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  padding: var(--space-6) var(--space-8);
+}
+
+.stateText {
+  margin: 0;
+  color: var(--c-warning-ink);
+  font-size: var(--fs-md);
+}
+
+.more {
+  margin: 0;
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+/* The sender's square doubles as the row's checkbox: a click picks the row for a bulk action. */
+.pick {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.pick:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.checkSquare {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-item);
+  background: var(--c-primary);
+  color: var(--c-on-primary);
+}
+
+.row[data-checked] {
+  background: var(--c-selected);
+}
+
+/* Une liste étroite : le nom seul sur la première ligne, à côté des marques et de la date. */
+@container maillist (max-width: 340px) {
+  .address {
+    display: none;
+  }
+
+  .row {
+    gap: var(--space-4);
+    padding-inline: var(--space-6);
+  }
+}
+
+/* Suivi dans la boîte d'origine : une information, jamais un bouton. */
+.flagged {
+  color: var(--c-advisory);
+}
+
+.flagged svg {
+  fill: currentColor;
+}
+
+/* L'extrait d'un résultat, sur deux lignes au plus ; venu d'une pièce jointe, son nom le précède. */
+.excerpt {
+  display: -webkit-box;
+  overflow: hidden;
+  margin-top: var(--space-1);
+  color: var(--c-ink-3);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.excerptFile {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-right: var(--space-4);
+  color: var(--c-ink-2);
+  vertical-align: bottom;
+}
+
+.mark {
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--c-advisory) 28%, transparent);
+  color: var(--c-ink);
+}
+
+.subject mark[data-cut] {
+  padding: 0;
+  background: transparent;
+  color: inherit;
+}

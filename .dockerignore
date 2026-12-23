@@ -1,0 +1,18 @@
+# Liste d'autorisation : la construction ne reçoit que le code. Ni .git, ni .worktrees, ni target,
+# ni données, ni secrets.
+*
+!Cargo.toml
+!Cargo.lock
+!.cargo/config.toml
+!crates
+!web
+!docs/openapi.json
+**/node_modules
+**/dist
+web/shots
+**/target
+**/.git
+**/.worktrees
+**/*.sqlite*
+**/*.key
+**/.env*

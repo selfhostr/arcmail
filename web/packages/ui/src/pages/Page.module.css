@@ -1,0 +1,54 @@
+/* L'en-tête et la zone défilante de la fenêtre des Réglages de Plimail (SettingsPage.module.css). */
+
+.head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  min-height: 60px;
+  padding: 0 20px 0 32px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+}
+
+.heading {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.sub {
+  overflow: hidden;
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.scroll {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-12);
+  min-height: 0;
+  padding: var(--density-pane) calc(var(--density-pane) + 8px) calc(var(--density-pane) + 8px);
+  overflow: auto;
+}
+
+/* Les groupes gardent leur hauteur : la page défile, ils ne s'écrasent pas. */
+.scroll > * {
+  flex-shrink: 0;
+}

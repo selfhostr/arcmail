@@ -1,0 +1,36 @@
+[package]
+name = "arcmail-control"
+description = "Clients, comptes d'accès, droits et clés"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-core.workspace = true
+# La copie avant migration est la même pour toutes les bases.
+arcmail-meta.workspace = true
+argon2 = { workspace = true, features = ["zeroize"] }
+blake3.workspace = true
+chacha20poly1305 = { workspace = true, features = ["zeroize"] }
+# Base32 du secret TOTP, déjà dans l'arbre.
+data-encoding = "2.11.1"
+# HMAC-SHA1 des codes TOTP (RFC 6238).
+hmac = "0.13.0"
+sha1 = "0.11.0"
+# Réseaux autorisés en notation CIDR.
+ipnet = { version = "2.12.3", features = ["serde"] }
+rand.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

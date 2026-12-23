@@ -1,0 +1,5 @@
+# SQLite appelle fsync par défaut, qui réécrit aussi les dates du fichier à chaque validation.
+# fdatasync garde la même garantie sous Linux (données et taille) pour trois fois moins cher.
+# arcmail-meta refuse de compiler sans ce réglage.
+[env]
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC"

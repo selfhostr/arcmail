@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Paquet pour wixl (msitools). x64 : Windows 64 bits, où vivent Outlook 32 et 64 bits ; les clés sont écrites
+     dans les deux vues du registre. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Arcmail pour Outlook" Language="1036" Codepage="1252" Version="$(var.Version)"
+           Manufacturer="selfhostr" UpgradeCode="5E9A0C31-77D4-4B3E-A1F8-2C6B90D4E715">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" Description="Complément Arcmail pour Outlook classique" />
+    <Media Id="1" Cabinet="arcmail.cab" EmbedCab="yes" />
+    <MajorUpgrade DowngradeErrorMessage="Une version plus récente d’Arcmail pour Outlook est déjà installée." />
+    <Property Id="ARPURLINFOABOUT" Value="https://selfhostr.io/arcmail/" />
+    <!-- Ouvert depuis « Applications installées » : désinstaller, rien à modifier. -->
+    <Icon Id="arcmail.ico" SourceFile="$(var.App)/../../src/AddIn/arcmail.ico" />
+    <Property Id="ARPPRODUCTICON" Value="arcmail.ico" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- Sans cela, une installation silencieuse fermerait Outlook d'elle-même (Restart Manager). -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <!-- Chaque installation écrit son journal dans %TEMP% : la page d'échec en donne le chemin. -->
+    <Property Id="MsiLogging" Value="voicewarmup" />
+
+    <Property Id="NETRELEASE">
+      <RegistrySearch Id="NetRelease" Root="HKLM" Key="SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full"
+                      Name="Release" Type="raw" Win64="yes" />
+    </Property>
+    <Condition Message="Il manque .NET Framework 4.8 sur cet ordinateur. Installez-le (dotnet.microsoft.com/download/dotnet-framework/net48), redémarrez, puis relancez cette installation.">Installed OR NETRELEASE &gt;= "#528040"</Condition>
+
+    <!-- Seulement depuis les fenêtres : une installation silencieuse n'en a pas besoin. -->
+    <Binary Id="OutlookCheck" SourceFile="$(var.App)/../outlookcheck.dll" />
+    <CustomAction Id="FindOutlook" BinaryKey="OutlookCheck" DllEntry="FindOutlook" Return="ignore" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Arcmail Outlook">
+          <Component Id="Files" Guid="D4EAA6B5-2F73-4188-B254-903E7FCD4135" Win64="yes">
+            <File Id="AddinDll" Name="Arcmail.Outlook.dll" Source="$(var.App)/Arcmail.Outlook.dll" KeyPath="yes" />
+        <File Id="CoreDll" Name="Arcmail.Outlook.Core.dll" Source="$(var.App)/Arcmail.Outlook.Core.dll" />
+        <File Id="WebViewCore" Name="Microsoft.Web.WebView2.Core.dll" Source="$(var.App)/Microsoft.Web.WebView2.Core.dll" />
+        <File Id="WebViewForms" Name="Microsoft.Web.WebView2.WinForms.dll" Source="$(var.App)/Microsoft.Web.WebView2.WinForms.dll" />
+        <File Id="WebViewLicense" Name="WebView2-LICENSE.txt" Source="$(var.App)/WebView2-LICENSE.txt" />
+        <File Id="WebViewNotice" Name="WebView2-NOTICE.txt" Source="$(var.App)/WebView2-NOTICE.txt" />
+        <File Id="ArcmailLicense" Name="LICENSE.txt" Source="$(var.App)/LICENSE.txt" />
+          </Component>
+          <Directory Id="Runtimes" Name="runtimes">
+          <Directory Id="WinX86" Name="win-x86">
+            <Directory Id="NativeX86" Name="native">
+              <Component Id="LoaderX86" Guid="A1B7D3E2-9C40-4E55-8F21-6D0B4C9A1E02" Win64="yes">
+                <File Id="LoaderX86" Name="WebView2Loader.dll" Source="$(var.App)/runtimes/win-x86/native/WebView2Loader.dll" KeyPath="yes" />
+              </Component>
+            </Directory>
+          </Directory>
+          <Directory Id="WinX64" Name="win-x64">
+            <Directory Id="NativeX64" Name="native">
+              <Component Id="LoaderX64" Guid="B2C8E4F3-0D51-4F66-9032-7E1C5DAB2F13" Win64="yes">
+                <File Id="LoaderX64" Name="WebView2Loader.dll" Source="$(var.App)/runtimes/win-x64/native/WebView2Loader.dll" KeyPath="yes" />
+              </Component>
+            </Directory>
+          </Directory>
+          <Directory Id="WinARM64" Name="win-arm64">
+            <Directory Id="NativeARM64" Name="native">
+              <Component Id="LoaderARM64" Guid="C3D9F5A4-1E62-4077-A143-8F2D6EBC3024" Win64="yes">
+                <File Id="LoaderARM64" Name="WebView2Loader.dll" Source="$(var.App)/runtimes/win-arm64/native/WebView2Loader.dll" KeyPath="yes" />
+              </Component>
+            </Directory>
+          </Directory>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Component Id="Registry64" Guid="E5FBB7C6-3084-4299-8365-A14F80DE5246" Win64="yes">
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}" Type="string" Value="Arcmail.Outlook.Addin" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\ProgId" Type="string" Value="Arcmail.Outlook" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\Implemented Categories\{62C8FE65-4EBB-45e7-B440-6E39B2CDBF29}" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Type="string" Value="mscoree.dll" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="ThreadingModel" Type="string" Value="Both" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="Class" Type="string" Value="Arcmail.Outlook.Addin" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="Assembly" Type="string" Value="Arcmail.Outlook, Version=$(var.Version).0, Culture=neutral, PublicKeyToken=null" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="RuntimeVersion" Type="string" Value="v4.0.30319" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="CodeBase" Type="string" Value="file:///[#AddinDll]" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\Arcmail.Outlook\CLSID" Type="string" Value="{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}" />
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Office\Outlook\Addins\Arcmail.Outlook" Name="FriendlyName" Type="string" Value="Arcmail" />
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Office\Outlook\Addins\Arcmail.Outlook" Name="Description" Type="string" Value="Chercher, lire et remettre les mails archivés dans Arcmail" />
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Office\Outlook\Addins\Arcmail.Outlook" Name="LoadBehavior" Type="integer" Value="3" />
+      </Component>
+      <Component Id="Registry32" Guid="F60CC8D7-4195-43AA-9476-B25091EF6357" Win64="no">
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}" Type="string" Value="Arcmail.Outlook.Addin" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\ProgId" Type="string" Value="Arcmail.Outlook" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\Implemented Categories\{62C8FE65-4EBB-45e7-B440-6E39B2CDBF29}" Type="string" Value="" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Type="string" Value="mscoree.dll" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="ThreadingModel" Type="string" Value="Both" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="Class" Type="string" Value="Arcmail.Outlook.Addin" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="Assembly" Type="string" Value="Arcmail.Outlook, Version=$(var.Version).0, Culture=neutral, PublicKeyToken=null" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="RuntimeVersion" Type="string" Value="v4.0.30319" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\CLSID\{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}\InprocServer32" Name="CodeBase" Type="string" Value="file:///[#AddinDll]" />
+        <RegistryValue Root="HKLM" Key="Software\Classes\Arcmail.Outlook\CLSID" Type="string" Value="{7C1E6B52-3D4A-4F0B-9E2D-A8C54B1F6E30}" />
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Office\Outlook\Addins\Arcmail.Outlook" Name="FriendlyName" Type="string" Value="Arcmail" />
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Office\Outlook\Addins\Arcmail.Outlook" Name="Description" Type="string" Value="Chercher, lire et remettre les mails archivés dans Arcmail" />
+        <RegistryValue Root="HKLM" Key="Software\Microsoft\Office\Outlook\Addins\Arcmail.Outlook" Name="LoadBehavior" Type="integer" Value="3" />
+      </Component>
+    </Directory>
+
+    <Feature Id="Complete" Level="1">
+      <ComponentRef Id="Files" />
+      <ComponentRef Id="LoaderX86" />
+      <ComponentRef Id="LoaderX64" />
+      <ComponentRef Id="LoaderARM64" />
+      <ComponentRef Id="Registry64" />
+      <ComponentRef Id="Registry32" />
+    </Feature>
+    <UIRef Id="Arcmail" />
+  </Product>
+
+  <?include Dialogs.wxi ?>
+</Wix>

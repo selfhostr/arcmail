@@ -1,0 +1,79 @@
+/* La fenêtre des Réglages de Plimail (settings/SettingsPage.module.css), sans sa colonne de sections. */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--c-canvas-deep) 72%, transparent);
+}
+
+.modal {
+  box-sizing: border-box;
+  display: flex;
+  width: min(620px, 90vw);
+  max-height: 90vh;
+  border: 1px solid var(--c-line-strong);
+  border-radius: 16px;
+  background: var(--c-surface);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+  outline: none;
+}
+
+.dialog {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  outline: none;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  height: 60px;
+  padding: 0 20px 0 32px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+}
+
+.close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--c-ink-soft);
+  cursor: pointer;
+  outline: none;
+}
+
+.close[data-hovered] {
+  background: var(--c-surface-2);
+  color: var(--c-ink);
+}
+
+.close[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.scroll {
+  min-height: 0;
+  padding: var(--density-pane) calc(var(--density-pane) + 8px) calc(var(--density-pane) + 8px);
+  overflow: auto;
+}

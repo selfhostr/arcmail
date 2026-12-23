@@ -1,0 +1,235 @@
+@import "@fontsource-variable/inter/wght.css";
+@import "@arcmail/tokens/tokens.css";
+
+/* No global border-box: the mockups are laid out with the browser's default sizing (the 260 px left
+   column is 261 px with its border), and the app reproduces them pixel for pixel. */
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--c-canvas);
+  color: var(--c-ink);
+  font-family: var(--font-ui);
+  font-size: var(--fs-md);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Every scroll area in the app (the viewport's too) has the same thin, themed bar; a rule that needs another
+   says so itself. The tokens resolve where the element is, so a box under data-scheme gets its own. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+
+/* A placeholder or a value longer than its field ends in … rather than being cut mid-letter ("Rechercher un ré"). */
+input {
+  text-overflow: ellipsis;
+}
+
+/* A native <select> list is drawn by the browser from the option's own colours; the app's selects are
+   transparent, which left the list white with pale text in the dark theme. Naming both fixes every select. */
+select {
+  color-scheme: inherit;
+}
+
+option,
+optgroup {
+  background-color: var(--c-surface-raised);
+  color: var(--c-ink);
+}
+
+a {
+  color: var(--c-ink);
+}
+
+a:hover {
+  color: var(--c-ink-bright);
+}
+
+:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+/* The ring is for the keyboard: a hover (a menu moves its focus to the item under the pointer) or a click never
+   draws one (a11y/inputModality.ts). Text fields keep theirs, since a click there is also typing. */
+html[data-input="pointer"] :focus-visible:not(input, textarea, select, [contenteditable]) {
+  outline: none;
+}
+
+/* Controls and rows are not text: a hover or a click on them selects nothing under them. The body of a mail,
+   fields and everything that says user-select on its own are left alone. */
+button,
+[role="button"],
+[role="menuitem"],
+[role="menuitemcheckbox"],
+[role="menuitemradio"],
+[role="option"],
+[role="tab"],
+[data-row],
+aside a,
+[role="separator"],
+summary,
+label {
+  user-select: none;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 10;
+  padding: 8px 12px;
+  border-radius: var(--radius-item);
+  background: var(--c-primary);
+  color: var(--c-on-primary);
+  font-weight: var(--fw-semibold);
+  transform: translateY(-200%);
+}
+
+.skip:focus {
+  transform: none;
+}
+
+/* Motion. Short (120 to 220 ms, the --motion-* tokens), one easing, and nothing that moves the layout around.
+   react-aria marks an overlay `data-entering` while it opens and `data-exiting` while it closes, and keeps it
+   mounted until the animation ends: popovers and menus fade and grow a little from the edge they hang on,
+   dialogs fade over a veil that fades, tooltips only fade. */
+@keyframes motion-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes motion-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes motion-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+@keyframes motion-pop-out {
+  to {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes motion-dialog {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+@keyframes motion-dialog-out {
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+}
+
+[data-placement][data-entering]:not([role="tooltip"]) {
+  animation: motion-pop var(--motion-fast) var(--motion-standard);
+}
+
+[data-placement][data-exiting]:not([role="tooltip"]) {
+  animation: motion-pop-out var(--motion-fast) var(--motion-standard) forwards;
+}
+
+[data-placement^="bottom"] {
+  transform-origin: top;
+}
+
+[data-placement^="top"] {
+  transform-origin: bottom;
+}
+
+[data-placement^="left"] {
+  transform-origin: right;
+}
+
+[data-placement^="right"] {
+  transform-origin: left;
+}
+
+[role="tooltip"][data-entering] {
+  animation: motion-fade var(--motion-fast) var(--motion-standard);
+}
+
+[role="tooltip"][data-exiting] {
+  animation: motion-fade-out var(--motion-fast) var(--motion-standard) forwards;
+}
+
+/* A modal overlay holds its modal, both marked; the modal is the one with nothing marked inside. */
+[data-entering]:has([data-entering]) {
+  animation: motion-fade var(--motion-slow) var(--motion-standard);
+}
+
+[data-exiting]:has([data-exiting]) {
+  animation: motion-fade-out var(--motion-slow) var(--motion-standard) forwards;
+}
+
+[data-entering]:not(:has([data-entering])):not([data-placement]) {
+  animation: motion-dialog var(--motion-slow) var(--motion-standard);
+}
+
+[data-exiting]:not(:has([data-exiting])):not([data-placement]) {
+  animation: motion-dialog-out var(--motion-slow) var(--motion-standard) forwards;
+}
+
+/* A thing that appears in place (a message swapping in the reader, a tab's panel, a calendar view). */
+.motion-fade-in {
+  animation: motion-fade var(--motion-base) var(--motion-standard);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation: none !important;
+  }
+}
+
+/* Marges des listes et des panneaux (Plimail : Réglages > Densité). */
+:root {
+  --density-row: 8px;
+  --density-pane: 24px;
+}
+
+/* Safari garde l'aspect de son système à une liste déroulante, quels que soient le fond et la hauteur demandés :
+   elle est dessinée ici, la même partout. */
+select:not([multiple]):not([size]) {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: var(--space-12);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%238b9099' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3 4.5 3 3 3-3'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right var(--space-4) center;
+  background-size: var(--space-6);
+}

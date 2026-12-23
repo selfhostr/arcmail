@@ -1,0 +1,68 @@
+.button {
+  display: inline-flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  color: var(--c-ink);
+  font-family: var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.button[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.button[data-disabled] {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.primary {
+  height: var(--size-primary-button);
+  gap: var(--space-4);
+  padding: 0 var(--space-8);
+  border-radius: var(--radius-block);
+  background: var(--c-primary);
+  color: var(--c-on-primary);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+}
+
+.secondary {
+  height: var(--size-app-button);
+  gap: var(--space-4);
+  padding: 0 var(--space-6);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-control);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+}
+
+.secondary[data-hovered] {
+  background: var(--c-line);
+}
+
+.icon {
+  justify-content: center;
+  padding: 0;
+  border-radius: var(--radius-item);
+  color: var(--c-ink-2);
+}
+
+.icon[data-hovered],
+.icon[data-pressed] {
+  color: var(--c-ink);
+}
+
+.md {
+  width: var(--size-icon-button);
+  height: var(--size-icon-button);
+}
+
+.sm {
+  width: var(--size-chip);
+  height: var(--size-chip);
+}

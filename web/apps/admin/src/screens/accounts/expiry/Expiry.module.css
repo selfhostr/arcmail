@@ -1,0 +1,26 @@
+.value {
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.years {
+  width: 72px;
+  text-align: right;
+}
+
+.reasons {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Un simple emballage de ligne : sans la marge que la fenêtre donne à ce qui n'en est pas une. */
+form.flush.flush {
+  margin: 0;
+}
+
+.flush:last-child > * {
+  border-bottom: 0;
+}

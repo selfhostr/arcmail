@@ -1,0 +1,131 @@
+/* One place, one shape: the bottom right of the window. */
+.region {
+  position: fixed;
+  right: var(--space-8);
+  bottom: var(--space-8);
+  z-index: 60;
+  display: flex;
+  max-width: min(420px, calc(100vw - var(--space-8) * 2));
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-2);
+  pointer-events: none;
+}
+
+.toast {
+  position: relative;
+  display: flex;
+  max-width: 100%;
+  height: 34px;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 0 var(--space-2) 0 var(--space-6);
+  overflow: hidden;
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-block);
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-float);
+  color: var(--c-ink);
+  font: var(--fs-md) / 1 var(--font-ui);
+  pointer-events: auto;
+  animation: toast-in var(--motion-base) var(--motion-standard);
+}
+
+.toast[data-tone="error"] {
+  border-color: var(--c-warning-ink);
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+.text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.action {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink-bright);
+  font: var(--fw-semibold) var(--fs-md) / 1 var(--font-ui);
+  cursor: pointer;
+  outline: none;
+}
+
+.close {
+  display: inline-flex;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink-2);
+  cursor: pointer;
+  outline: none;
+}
+
+.action[data-hovered],
+.close[data-hovered] {
+  background: var(--c-line);
+  color: var(--c-ink-bright);
+}
+
+.action[data-focus-visible],
+.close[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.tip {
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-item);
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-float);
+  color: var(--c-ink);
+  font-size: var(--fs-sm);
+}
+
+/* The time left to take the action back runs out under the notice. */
+.progress {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  background: var(--c-primary);
+  transform-origin: left center;
+  animation: toast-run linear forwards;
+}
+
+@keyframes toast-run {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toast {
+    animation: none;
+  }
+
+  .progress {
+    display: none;
+  }
+}

@@ -1,0 +1,73 @@
+/* Ce que la colonne de Plimail n'avait pas : le choix du client, la ligne d'un compte qui est aussi un lien, le
+   dossier disparu. Le reste vient de `shellStyles`. */
+
+.tenant {
+  margin-top: var(--space-2);
+}
+
+.tenant select {
+  width: 100%;
+  height: var(--size-nav-item);
+  padding: 0 var(--space-4);
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius-item);
+  background: var(--c-surface);
+  color: var(--c-ink);
+  font: var(--fs-md) var(--font-ui);
+  cursor: pointer;
+}
+
+.tenant select:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.accountRow {
+  height: var(--size-account-row);
+}
+
+/* La flèche du compte est la colonne 0, comme le bouton de compte de Plimail. */
+.accountRow > button {
+  width: var(--space-10);
+}
+
+.accountLink {
+  flex: 1;
+  min-width: 0;
+  height: var(--size-account-row);
+  padding-left: 0;
+  color: var(--c-ink);
+  font-weight: var(--fw-medium);
+}
+
+.chip {
+  background: var(--c-line-strong);
+  color: var(--c-ink);
+}
+
+.label {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gone {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--c-advisory);
+}
+
+.count {
+  color: var(--c-ink-3);
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}

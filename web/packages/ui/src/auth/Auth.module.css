@@ -1,0 +1,483 @@
+/* Les pages hors session : un panneau de papier plié à gauche, le formulaire à droite. Maquette C1 de Plimail.
+   La page suit l'ordinateur (`useSystemTheme`), donc `prefers-color-scheme` suffit pour les teintes du papier. */
+
+.page {
+  --panel: #0d0f12;
+  --field: #14171c;
+  --mark: #111419;
+  --mark-line: #2b3038;
+  --a1: #3a3f48;
+  --a2: #191c21;
+  --b1: #101216;
+  --b2: #2d3138;
+  --c1: #2d3138;
+  --c2: #191c21;
+  --d1: #08090b;
+  --d2: #101216;
+  --e1: #22262c;
+  --e2: #0d0f12;
+  --f1: #0d0f12;
+  --f2: #22262c;
+  height: 100%;
+  overflow: auto;
+  background: var(--c-canvas);
+  color: var(--c-ink);
+}
+
+@media (prefers-color-scheme: light) {
+  .page {
+    --panel: #f1f1f1;
+    --field: #efefef;
+    --mark: #efefef;
+    --mark-line: #d2d2d2;
+    --a1: #fafafa;
+    --a2: #d9d9da;
+    --b1: #c3c4c7;
+    --b2: #ffffff;
+    --c1: #ffffff;
+    --c2: #d9d9da;
+    --d1: #adafb4;
+    --d2: #c3c4c7;
+    --e1: #e4e4e6;
+    --e2: #f1f1f1;
+    --f1: #f1f1f1;
+    --f2: #e4e4e6;
+  }
+}
+
+.frame {
+  box-sizing: border-box;
+  display: flex;
+  gap: 16px;
+  min-height: 100%;
+  padding: 16px;
+}
+
+.panel {
+  position: relative;
+  isolation: isolate;
+  box-sizing: border-box;
+  display: flex;
+  flex: 1 1 380px;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 48px;
+  overflow: hidden;
+  padding: 28px;
+  border-radius: 20px;
+  background: var(--panel);
+}
+
+.paper {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.fold-a stop:first-child {
+  stop-color: var(--a1);
+}
+
+.fold-a stop:last-child {
+  stop-color: var(--a2);
+}
+
+.fold-b stop:first-child {
+  stop-color: var(--b1);
+}
+
+.fold-b stop:last-child {
+  stop-color: var(--b2);
+}
+
+.fold-c stop:first-child {
+  stop-color: var(--c1);
+}
+
+.fold-c stop:last-child {
+  stop-color: var(--c2);
+}
+
+.fold-d stop:first-child {
+  stop-color: var(--d1);
+}
+
+.fold-d stop:last-child {
+  stop-color: var(--d2);
+}
+
+.fold-e stop:first-child {
+  stop-color: var(--e1);
+}
+
+.fold-e stop:last-child {
+  stop-color: var(--e2);
+}
+
+.fold-f stop:first-child {
+  stop-color: var(--f1);
+}
+
+.fold-f stop:last-child {
+  stop-color: var(--f2);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 28px;
+  font-weight: var(--fw-semibold);
+  line-height: 36px;
+  letter-spacing: -0.03em;
+}
+
+.brand svg {
+  flex-shrink: 0;
+  fill: none;
+  stroke: var(--c-ink);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 4.5;
+}
+
+.brand rect {
+  fill: var(--mark);
+  stroke: var(--mark-line);
+  stroke-width: 1;
+}
+
+.slogan {
+  max-width: 330px;
+  margin: 0;
+  font-size: 26px;
+  font-weight: var(--fw-semibold);
+  line-height: 34px;
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.side {
+  box-sizing: border-box;
+  display: flex;
+  flex: 1.45 1 420px;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  padding: 24px 16px 12px;
+}
+
+.main {
+  box-sizing: border-box;
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  justify-content: center;
+  width: 360px;
+  max-width: 100%;
+  padding: 32px 0 56px;
+}
+
+.signIn {
+  width: 336px;
+}
+
+.license {
+  flex-shrink: 0;
+  color: var(--c-ink-3);
+  font-size: var(--fs-sm);
+  line-height: 16px;
+}
+
+/* Fenêtre étroite : le panneau passe au-dessus, et laisse la place au formulaire si elle est basse aussi (les
+   petites fenêtres de connexion d'Outlook et de Thunderbird). */
+@media (max-width: 847px) {
+  .frame {
+    flex-direction: column;
+  }
+
+  .panel {
+    flex: 0 0 auto;
+    min-height: 260px;
+  }
+
+  .side {
+    flex: 1 0 auto;
+    align-self: stretch;
+  }
+}
+
+@media (max-width: 847px) and (max-height: 760px) {
+  .panel {
+    min-height: 0;
+    padding: 20px;
+  }
+
+  .slogan {
+    display: none;
+  }
+
+  .side {
+    padding-top: 0;
+  }
+
+  .main {
+    padding: 16px 0 24px;
+  }
+}
+
+/* Un champ plein de la connexion. */
+.line {
+  position: relative;
+}
+
+.line input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 46px;
+  padding: 0 16px;
+  border: 1px solid var(--field);
+  border-radius: 12px;
+  outline: none;
+  background: var(--field);
+  color: var(--c-ink);
+  font: 15px / 20px var(--font-ui);
+}
+
+.line .secret {
+  padding-right: 50px;
+}
+
+.line input::placeholder {
+  color: var(--c-ink-2);
+  opacity: 1;
+}
+
+.line input:focus {
+  border-color: var(--c-ink-2);
+}
+
+.line .invalid,
+.line .invalid:focus {
+  border-color: var(--c-warning);
+}
+
+/* Le navigateur peint les champs qu'il remplit de sa couleur : on remet la nôtre. */
+.line input:-webkit-autofill {
+  box-shadow: 0 0 0 60px var(--field) inset;
+  -webkit-text-fill-color: var(--c-ink);
+  caret-color: var(--c-ink);
+}
+
+.eye {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--c-ink-2);
+  cursor: pointer;
+}
+
+.eye svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.8;
+}
+
+.go {
+  height: 46px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--c-primary);
+  color: var(--c-on-primary);
+  font: 600 15px / 20px var(--font-ui);
+  cursor: pointer;
+}
+
+.go:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.go:focus-visible,
+.eye:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+/* Sous le bouton, une ligne toujours réservée : l'erreur paraît sans rien déplacer. */
+.under {
+  min-height: 20px;
+}
+
+.signIn .alert,
+.note {
+  justify-content: center;
+  text-align: center;
+}
+
+.note {
+  margin: 0;
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+
+.title {
+  margin: 0 0 8px;
+  font-size: 28px;
+  font-weight: var(--fw-bold);
+  line-height: 36px;
+  letter-spacing: -0.03em;
+}
+
+.signIn .title {
+  margin-bottom: 28px;
+  font-size: 32px;
+  line-height: 40px;
+  white-space: nowrap;
+}
+
+.hint {
+  margin: 0 0 20px;
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  line-height: 1.5;
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.signIn .form {
+  gap: 10px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.label {
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+}
+
+.fieldHint {
+  color: var(--c-ink-2);
+  font-size: var(--fs-sm);
+}
+
+.input {
+  box-sizing: border-box;
+  height: var(--size-control);
+  padding: 0 var(--space-6);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-block);
+  background: var(--c-surface-2);
+  color: var(--c-ink);
+  font: var(--fs-md) var(--font-ui);
+}
+
+.input::placeholder {
+  color: var(--c-ink-3);
+}
+
+.input:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.invalid {
+  border-color: var(--c-warning);
+}
+
+.submit {
+  justify-content: center;
+  width: 100%;
+  margin-top: var(--space-2);
+}
+
+.wide {
+  justify-content: center;
+  width: 100%;
+}
+
+.alertSlot:empty {
+  display: none;
+}
+
+.alert {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+  margin: 0;
+  color: var(--c-warning-ink);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+
+.alert svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.notice {
+  margin: 0 0 var(--space-8);
+  padding: var(--space-4) var(--space-6);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-block);
+  background: var(--c-surface-2);
+  color: var(--c-ink-soft);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 28px;
+  margin-top: var(--space-4);
+}
+
+.quiet {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--c-ink-2);
+  font: var(--fs-md) / 24px var(--font-ui);
+  cursor: pointer;
+}
+
+.quiet:hover {
+  color: var(--c-ink);
+}
+
+.quiet:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+/* Sans phrase d'aide, le premier libellé ne colle pas au titre. */
+.main:not(.signIn) > .title + .form {
+  margin-top: var(--space-8);
+}

@@ -1,0 +1,20 @@
+[package]
+name = "arcmail-render"
+description = "Nettoyage d'un corps de mail et page à afficher, sans réseau ni disque"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Liste blanche d'éléments et d'attributs, sur l'analyseur HTML de Servo (html5ever).
+ammonia = "4.2.6"
+# Images jointes reprises dans la page.
+base64.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

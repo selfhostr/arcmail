@@ -1,0 +1,273 @@
+/* Repris de Plimail : les grandes fenêtres de la lecture (aperçu d’une pièce, original). */
+.overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-12);
+  background: var(--shadow-scrim);
+}
+
+.modal {
+  display: flex;
+  width: min(1040px, 100%);
+  height: min(860px, 100%);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-card);
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+
+.dialog {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  outline: none;
+}
+
+.head {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-4);
+  height: 56px;
+  padding: 0 var(--space-4) 0 var(--space-10);
+  border-bottom: 1px solid var(--c-line-strong);
+}
+
+.title {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.size {
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  white-space: nowrap;
+}
+
+.download {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: var(--size-app-button);
+  padding: 0 var(--space-6);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-control);
+  color: var(--c-ink);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.download:hover {
+  background: var(--c-line);
+}
+
+.download:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.stage {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  background: var(--c-canvas);
+}
+
+.zoomStage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+  touch-action: none;
+  user-select: none;
+}
+
+.zoomStage[data-zoomed] {
+  cursor: grab;
+}
+
+.zoomStage[data-dragging] {
+  cursor: grabbing;
+}
+
+.zoomStage:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: -2px;
+}
+
+.zoomImage {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  transform-origin: center;
+  will-change: transform;
+}
+
+.zoomBar {
+  position: absolute;
+  bottom: var(--space-6);
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--c-line-strong);
+  border-radius: var(--radius-control);
+  background: var(--c-surface-2);
+  box-shadow: var(--shadow-float);
+  transform: translateX(-50%);
+}
+
+.zoomLevel {
+  min-width: 64px;
+  height: var(--size-icon-button);
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-item);
+  background: transparent;
+  color: var(--c-ink-2);
+  font: inherit;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.zoomLevel:hover {
+  color: var(--c-ink);
+  background: var(--c-line);
+}
+
+.zoomLevel:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+.image {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.pdf {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: var(--c-surface);
+}
+
+.raw {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: var(--space-8) var(--space-10);
+  overflow: auto;
+  color: var(--c-ink-body);
+  font: var(--fs-sm) / 1.6 var(--font-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-line-strong) transparent;
+}
+
+.pre {
+  margin: 0;
+  font: inherit;
+  white-space: inherit;
+}
+
+.note {
+  margin: 0;
+  padding: var(--space-8) var(--space-10);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+}
+
+.noteError {
+  color: var(--c-warning-ink);
+}
+
+.state {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4);
+  padding: var(--space-12);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  text-align: center;
+}
+
+.stateTitle {
+  margin: 0;
+  color: var(--c-ink);
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+}
+
+.tabbed,
+.tabPanel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  outline: none;
+}
+
+.tabs {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.tab {
+  height: var(--size-icon-button);
+  padding: 0 var(--space-6);
+  border: 1px solid transparent;
+  border-radius: var(--radius-item);
+  color: var(--c-ink-2);
+  font-size: var(--fs-md);
+  line-height: var(--size-icon-button);
+  cursor: pointer;
+}
+
+.tab[data-hovered] {
+  background: var(--c-line);
+  color: var(--c-ink);
+}
+
+.tab[data-selected] {
+  border-color: var(--c-line-strong);
+  background: var(--c-surface);
+  color: var(--c-ink);
+  font-weight: var(--fw-medium);
+}
+
+.tab[data-focus-visible] {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}

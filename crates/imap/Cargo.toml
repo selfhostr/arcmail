@@ -1,0 +1,32 @@
+[package]
+name = "arcmail-imap"
+description = "Synchronisation IMAP en lecture seule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-core.workspace = true
+async-imap.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+# Réseaux autorisés en notation CIDR.
+ipnet = "2.12.3"
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+tokio-rustls.workspace = true
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+tracing-subscriber.workspace = true

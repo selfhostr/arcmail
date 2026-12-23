@@ -1,0 +1,45 @@
+.page {
+  display: flex;
+  height: 100%;
+}
+
+.nav {
+  width: var(--size-sidebar);
+  border-right: 1px solid var(--c-line);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  width: 380px;
+  border-right: 1px solid var(--c-line);
+  padding: var(--space-6);
+}
+
+.list button {
+  padding: var(--space-4) var(--space-6);
+  border: 0;
+  border-radius: var(--radius-item);
+  background: none;
+  color: var(--c-ink-2);
+  font: inherit;
+  text-align: left;
+}
+
+.list button[aria-current="true"] {
+  background: var(--c-selected);
+  color: var(--c-ink);
+}
+
+.main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.none {
+  margin: auto;
+  color: var(--c-ink-2);
+}

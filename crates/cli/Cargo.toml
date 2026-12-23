@@ -1,0 +1,52 @@
+[package]
+name = "arcmail-cli"
+description = "Ligne de commande d'Arcmail : serveur et client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "arcmail"
+path = "src/main.rs"
+
+[dependencies]
+arcmail-api.workspace = true
+arcmail-control.workspace = true
+arcmail-core.workspace = true
+arcmail-engine.workspace = true
+arcmail-extract.workspace = true
+# Vérification du journal hors ligne, sans ouvrir le moteur.
+arcmail-journal.workspace = true
+# Lots envoyés à l'import et ZIP lus en direct.
+arcmail-transfer.workspace = true
+jiff.workspace = true
+axum.workspace = true
+clap.workspace = true
+# Le serveur d'axum ne borne ni l'attente des en-têtes ni le nombre de connexions.
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
+# Saisie masquée des mots de passe.
+rpassword = "7.5.5"
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+# Fichier anonyme d'un lot en préparation.
+tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["json"] }
+# Client HTTP synchrone et léger ; le fournisseur TLS est celui du reste du projet (ring).
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+
+[dev-dependencies]
+# Les codes TOTP des essais, calculés sans le code du serveur.
+data-encoding = "2.11.1"
+hmac = "0.13.0"
+sha1 = "0.11.0"
+futures.workspace = true

@@ -1,0 +1,73 @@
+[package]
+name = "arcmail-engine"
+description = "Moteur d'archivage : assemble stockage, métadonnées, recherche, journal et synchronisation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-control.workspace = true
+arcmail-core.workspace = true
+arcmail-extract.workspace = true
+arcmail-imap.workspace = true
+arcmail-journal.workspace = true
+arcmail-meta.workspace = true
+arcmail-mime.workspace = true
+arcmail-search.workspace = true
+arcmail-store.workspace = true
+arcmail-transfer.workspace = true
+base64.workspace = true
+blake3.workspace = true
+# Texte extrait des pièces jointes : chiffré, comme les packs.
+chacha20poly1305 = { workspace = true, features = ["zeroize"] }
+jiff.workspace = true
+rand.workspace = true
+rayon.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
+rustls.workspace = true
+# Espace disque libre, priorité du fil d'entretien. Déjà utilisée par arcmail-extract.
+rustix = { version = "1.1.6", features = ["fs", "process", "time"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+# Horodatage RFC 3161 des sceaux du journal : un POST borné, sans exécuteur asynchrone.
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+uuid.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
+zstd.workspace = true
+
+[dev-dependencies]
+data-encoding = "2.11.1"
+hmac = "0.13.0"
+sha1 = "0.11.0"
+proptest.workspace = true
+tempfile.workspace = true
+# Le serveur IMAP factice des tests vient d'arcmail-imap, comme les options de rcgen.
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+tokio-rustls.workspace = true
+
+# Le sous-processus d'extraction des tests. Le serveur, lui, relance son propre exécutable.
+[[bin]]
+name = "arcmail-engine-test-worker"
+path = "tests/worker/main.rs"
+test = false
+doc = false
+
+[[test]]
+name = "engine"
+path = "tests/engine/main.rs"
+
+[[test]]
+name = "maintenance"
+path = "tests/maintenance/main.rs"
+
+[[test]]
+name = "full_disk"

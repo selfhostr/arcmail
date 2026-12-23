@@ -1,0 +1,27 @@
+[package]
+name = "arcmail-journal"
+description = "Journal chaîné, scellement et ancrage externe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arcmail-core.workspace = true
+blake3.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+# SHA-256 : seule empreinte que toute autorité RFC 3161 et `openssl ts` acceptent.
+sha2 = "0.11.3"
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true

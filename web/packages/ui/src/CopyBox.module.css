@@ -1,0 +1,27 @@
+.box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.text {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-4) var(--space-6);
+  border: 1px solid var(--c-line);
+  border-radius: var(--radius-item);
+  background: var(--c-canvas);
+  color: var(--c-ink);
+  font-family: var(--font-code);
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.refused {
+  flex-basis: 100%;
+  color: var(--c-warning-ink);
+  font-size: var(--fs-sm);
+}

@@ -1,0 +1,31 @@
+{
+  "name": "@arcmail/api",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./mock": "./src/mock/browser.ts",
+    "./mock/server": "./src/mock/server.ts"
+  },
+  "scripts": {
+    "gen": "openapi-typescript ../../../docs/openapi.json -o src/schema.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.108.4"
+  },
+  "peerDependencies": {
+    "react": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/react": "^19.3.3",
+    "msw": "^3.0.8",
+    "openapi-typescript": "^7.13.0",
+    "react": "^19.3.1",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}
