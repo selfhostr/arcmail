@@ -19,6 +19,12 @@ Include what you can of: the affected component, steps to reproduce or a proof o
 
 This is a volunteer-maintained project; there is no bug bounty. The advisory stays private until a fix is released, and reporters are credited unless they prefer not to be.
 
+## How dependencies are watched
+
+- Every change and every night: known vulnerabilities, licences, package sources and leaked secrets (`security.yml`). The published image is scanned every night too, and rebuilt when a fix exists.
+- CodeQL on every change. Dependabot proposes updates weekly; an ordinary release waits 7 days, a security fix does not wait.
+- Everything is locked by hash: crates, npm and NuGet packages, base images, CI actions and tools. Install scripts of npm packages do not run.
+
 ## Scope
 
 In scope: sign-in, sessions, two-factor authentication and API tokens; the separation between clients and between mailboxes; the rendering of hostile messages; imports and attachment extraction; encryption and the operation journal; anything that deletes from an archive or from a mail server; the Outlook and Thunderbird add-ins; the defaults of the image and of `compose.yaml`.

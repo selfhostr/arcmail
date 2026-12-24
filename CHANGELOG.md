@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- ammonia 4.2.7 (RUSTSEC-2026-0716). arcmail was not affected: the tags involved were already refused.
+- Nightly checks of dependencies and of the published image, CodeQL, locked NuGet packages.
+
 ## 0.1.0 (2026-12-23)
 
 First public version. Alpha: try it next to what you use today, not in its place.

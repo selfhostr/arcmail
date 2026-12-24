@@ -1,3 +1,9 @@
 packages:
   - packages/*
   - apps/*
+# Une version publiée depuis moins de 3 jours est refusée (Dependabot en attend 7) : le temps qu'un paquet piégé soit repéré.
+minimumReleaseAge: 4320
+# Aucun paquet n'exécute de script à l'installation, sauf ceux nommés ici.
+strictDepBuilds: true
+# Pas de source hors du registre dans les dépendances des dépendances.
+blockExoticSubdeps: true

@@ -1,13 +1,10 @@
 # syntax=docker/dockerfile:1
 
-# Bases figées par empreinte : changer ensemble l'étiquette et l'empreinte. La version de Rust est
+# Bases figées par empreinte, écrites dans les FROM pour que Dependabot les suive. La version de Rust est
 # celle qu'emploie le dépôt.
-ARG RUST_IMAGE=rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
-ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
-ARG NODE_IMAGE=node:22.23.5-alpine3.24@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
 
 # Les interfaces web : des fichiers statiques, construits sur la machine qui construit.
-FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS web
+FROM --platform=$BUILDPLATFORM node:22.23.5-alpine3.24@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS web
 RUN npm i -g pnpm@12.25.1
 WORKDIR /src
 # Les types de l'API sont tirés de sa description.
@@ -18,7 +15,7 @@ RUN --mount=type=cache,id=arcmail-pnpm-store,target=/root/.local/share/pnpm/stor
     pnpm install --frozen-lockfile \
  && pnpm build
 
-FROM ${RUST_IMAGE} AS build
+FROM rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 # Nombre de compilations simultanées, pour une machine partagée.
 ARG CARGO_JOBS=default
 WORKDIR /src
@@ -34,7 +31,7 @@ RUN --mount=type=cache,id=arcmail-cargo-registry,target=/usr/local/cargo/registr
  && CARGO_TARGET_DIR=/target cargo build --release --locked --jobs "$CARGO_JOBS" -p arcmail-cli \
  && cp /target/release/arcmail /usr/local/bin/arcmail
 
-FROM ${DEBIAN_IMAGE}
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # Certificats du système : connexions IMAPS et horodatage. Les listes et archives d'apt restent
 # dans des montages temporaires : elles n'entrent pas dans l'image.
 # hadolint ignore=DL3008

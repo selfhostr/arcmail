@@ -1,0 +1,68 @@
+name: Security
+
+# Every push and pull request, and every night: a new advisory must turn this red without waiting for a commit.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_DENY: 0.22.3
+  CARGO_DENY_SHA: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+  OSV: 2.8.1
+  OSV_SHA: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+  GITLEAKS: 8.30.1
+  GITLEAKS_SHA: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+# The tools are downloaded by exact hash: no third-party action runs here.
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Fetch the tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP/bin"
+          curl -sSfLo deny.tar.gz "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY/cargo-deny-$CARGO_DENY-x86_64-unknown-linux-musl.tar.gz"
+          curl -sSfLo osv-scanner "https://github.com/google/osv-scanner/releases/download/v$OSV/osv-scanner_linux_amd64"
+          curl -sSfLo leaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS/gitleaks_${GITLEAKS}_linux_x64.tar.gz"
+          printf '%s  %s\n' "$CARGO_DENY_SHA" deny.tar.gz "$OSV_SHA" osv-scanner "$GITLEAKS_SHA" leaks.tar.gz | sha256sum -c -
+          tar xzf deny.tar.gz --strip-components 1 && tar xzf leaks.tar.gz gitleaks && chmod +x osv-scanner
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Rust advisories, licences and sources
+        run: cargo-deny check
+      - name: Web and Outlook advisories
+        if: always()
+        run: osv-scanner scan source --lockfile web/pnpm-lock.yaml --lockfile outlook/src/AddIn/packages.lock.json --lockfile outlook/tests/Core.Tests/packages.lock.json
+      - name: Secrets, in the whole history
+        if: always()
+        run: gitleaks git . --no-banner --redact
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      # Red when a fix exists for something the published image contains: it must then be rebuilt.
+      - name: Published image
+        run: |
+          curl -sSfLo osv-scanner "https://github.com/google/osv-scanner/releases/download/v$OSV/osv-scanner_linux_amd64"
+          echo "$OSV_SHA  osv-scanner" | sha256sum -c - && chmod +x osv-scanner
+          docker pull -q codefloe.com/selfhostr/arcmail:latest
+          ./osv-scanner scan image codefloe.com/selfhostr/arcmail:latest | tee report.txt || true
+          grep -qE '^(No issues found|0 vulnerabilities can be fixed)' report.txt

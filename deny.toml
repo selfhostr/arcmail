@@ -1,0 +1,46 @@
+# Ce que cargo-deny refuse : une faille connue, une licence incompatible, une source autre que crates.io.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+# Une caisse abandonnée ou retirée fait échouer aussi : l'exception se justifie ici, avec une date de fin.
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+  # Aucune des trois n'a de faille connue ni de version de remplacement ; tirées par une dépendance directe.
+  { id = "RUSTSEC-2026-0543", reason = "chrono, par async-imap : dates IMAP seulement ; à revoir à chaque version d'async-imap" },
+  { id = "RUSTSEC-2026-0441", reason = "pin-utils, par async-imap : une macro, archivée car reprise par la bibliothèque standard" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser, par pdf-extract : lit des polices dans le processus d'extraction isolé" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "CDLA-Permissive-2.0",
+]
+# MPL-2.0 : copyleft par fichier, compatible tant qu'on ne modifie pas ces deux caisses.
+exceptions = [
+  { crate = "cssparser", allow = ["MPL-2.0"] },
+  { crate = "dtoa-short", allow = ["MPL-2.0"] },
+]
+
+[bans]
+wildcards = "deny"
+allow-wildcard-paths = true
+multiple-versions = "allow"
+# Pas d'OpenSSL ni de second client TLS : rustls seul parle au réseau.
+deny = [{ crate = "openssl" }, { crate = "openssl-sys" }, { crate = "native-tls" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
