@@ -17,7 +17,7 @@
     "@biomejs/biome": "^2.6.9",
     "@playwright/test": "1.65.1",
     "@rolldown/plugin-babel": "^0.3.2",
-    "@types/node": "^22.20.7",
+    "@types/node": "^26.6.12",
     "@vitejs/plugin-react": "^6.3.0",
     "babel-plugin-react-compiler": "^1.0.0",
     "typescript": "^7.0.2",
