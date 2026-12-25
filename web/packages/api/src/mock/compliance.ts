@@ -31,6 +31,8 @@ type State = {
   backupAsked: number | null;
   backupDone: number | null;
   rules: Set<string>;
+  resumed: boolean;
+  reviewed: boolean;
 };
 
 const states = new WeakMap<Data, State>();
@@ -47,6 +49,8 @@ function state(): State {
       backupAsked: null,
       backupDone: null,
       rules: new Set(),
+      resumed: false,
+      reviewed: false,
     };
     states.set(data, found);
   }
@@ -133,16 +137,37 @@ function alerts(tenant: string | null): Alert[] {
   const data = mockData();
   const first = data.tenants[0]?.id;
   const base = { detail: '', count: 1, first_at: iso(NOW - 2 * DAY), last_at: iso(NOW - 3 * HOUR) };
-  const extra: Alert[] = [
-    {
+  const extra: Alert[] = [];
+  if (mockScenario() === 'restored' && !state().reviewed) {
+    extra.push({
+      ...base,
+      tenant: null,
+      severity: 'warning',
+      kind: 'access_restored',
+      subject: '',
+      message: 'Accès à vérifier après une restauration.',
+      detail: `${data.users.length} utilisateur(s) à relire, 1 jeton(s) d'API suspendu(s)`,
+    });
+  }
+  if (held()) {
+    extra.push({
+      ...base,
+      tenant: null,
+      severity: 'warning',
+      kind: 'backup_held',
+      subject: '',
+      message: 'Sauvegardes arrêtées : dossier à confirmer.',
+    });
+  } else {
+    extra.push({
       ...base,
       tenant: null,
       severity: 'warning',
       kind: 'backup_failed',
       subject: '',
       message: 'La dernière sauvegarde est incomplète.',
-    },
-  ];
+    });
+  }
   if (first && !state().accepted.has(DAMAGED_PACK)) {
     extra.push({
       ...base,
@@ -194,16 +219,38 @@ function task(name: string, hoursAgo: number, key: string, outcome: 'done' | 'pa
   };
 }
 
+const copies = (repaired: number) => ({
+  checked: 212,
+  oldest_check: iso(NOW - 26 * 24 * HOUR),
+  repaired,
+  last_repair: repaired ? iso(NOW - 56.5 * HOUR) : null,
+  damaged: 0,
+  damaged_snapshots: [],
+});
+
+/** L'instance vient d'une restauration : ses sauvegardes attendent une décision. */
+const held = () =>
+  mockScenario() === 'restored' && !state().resumed
+    ? { reason: 'restored', destination: '/sauvegardes/arcmail' }
+    : null;
+
 function backup() {
   const s = state();
-  if (mockScenario() === 'empty') return { ...task('backup', 0, 'backup', null), missing: [] };
+  if (mockScenario() === 'empty')
+    return { ...task('backup', 0, 'backup', null), missing: [], copies: copies(0) };
   const age = s.backupAsked === null ? null : Date.now() - s.backupAsked;
   if (age !== null && age >= 6000) s.backupDone = (s.backupAsked as number) + 6000;
   // Chaque nuit à 02:00, heure de Zurich des essais : le faux réglage et la sauvegarde concordent.
   const view = { ...task('backup', 8.5, 'backup', 'done'), next_at: iso(NOW + 15.5 * HOUR) };
   const data = mockData();
   const missing = s.backupDone ? [] : data.tenants.slice(1).map((t) => ({ tenant: t.id, name: t.name }));
-  return { ...view, detail: missing.length ? 'Un client ne s’ouvre pas.' : null, missing };
+  return {
+    ...view,
+    detail: missing.length ? 'Un client ne s’ouvre pas.' : null,
+    missing,
+    copies: copies(1),
+    held: held(),
+  };
 }
 
 const loss = () => ({
@@ -317,6 +364,47 @@ export const complianceHandlers: RequestHandler[] = [
   }),
 
   route('get', `${API}/backup`, (c) => (c.user.instance_admin ? json(backup()) : forbidden())),
+  route('get', `${API}/restored-access`, (c) => {
+    if (!c.user.instance_admin) return forbidden();
+    if (mockScenario() !== 'restored' || state().reviewed) return json(null);
+    const data = mockData();
+    const nameOf = (id: string) => data.tenants.find((t) => t.id === id)?.name ?? '';
+    return json({
+      backed_up_at: iso(NOW - 8.5 * HOUR),
+      restored_at: iso(NOW - HOUR),
+      users: data.users
+        .filter((u) => !u.disabled)
+        .map((u) => ({
+          id: u.id,
+          login: u.login,
+          instance_admin: u.instance_admin,
+          tenants: u.tenants.map(nameOf),
+        })),
+      tokens: data.tokens
+        .filter((t) => !t.revoked_at)
+        .map((t) => ({
+          id: t.id,
+          name: t.name,
+          role: t.role,
+          tenant: t.tenant,
+          tenant_name: nameOf(t.tenant),
+          last_used_at: t.last_used_at ?? null,
+        })),
+    });
+  }),
+  route('post', `${API}/restored-access`, async (c) => {
+    if (!c.user.instance_admin) return forbidden();
+    const { keep } = await c.body<{ keep: string[] }>();
+    const left = mockData().tokens.filter((t) => !t.revoked_at && !keep.includes(t.id));
+    for (const t of left) t.revoked_at = new Date().toISOString();
+    state().reviewed = true;
+    return json({ kept: keep.length, revoked: left.length });
+  }),
+  route('post', `${API}/backup/resume`, (c) => {
+    if (!c.user.instance_admin) return forbidden();
+    state().resumed = true;
+    return none();
+  }),
   route('post', `${API}/backup`, (c) => {
     if (!c.user.instance_admin) return forbidden();
     state().backupAsked = Date.now();

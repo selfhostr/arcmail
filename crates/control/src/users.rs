@@ -3,10 +3,11 @@
 use crate::crypto::{self, Secret};
 use crate::tenants::require_live;
 use crate::throttle::Attempt;
-use crate::{Access, Control, ControlError, PasswordParams, Principal, Result, Role, keys};
+use crate::{Access, Control, ControlError, PasswordParams, Principal, Result, Role, keys, trail};
 use arcmail_core::{AccountId, TenantId, Timestamp};
 use argon2::{Algorithm, Argon2, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
 use std::fmt;
 use uuid::Uuid;
 
@@ -67,10 +68,11 @@ pub(crate) fn normalize_login(login: &str) -> Result<String> {
     Ok(login)
 }
 
+/// Pour un mot de passe qu'on pose : ceux d'avant, plus courts, ouvrent toujours la session.
 fn check_password(password: &str) -> Result<()> {
-    if password.chars().count() < 10 || password.len() > 1024 {
+    if password.chars().count() < 12 || password.len() > 1024 {
         return Err(ControlError::Invalid(
-            "le mot de passe doit faire de 10 à 1024 caractères",
+            "le mot de passe doit faire de 12 à 1024 caractères",
         ));
     }
     Ok(())
@@ -177,6 +179,7 @@ fn write_membership(
     tenant: TenantId,
     user: UserId,
     role: Option<(Role, &[AccountId])>,
+    now: Timestamp,
 ) -> Result<()> {
     require_live(tx, tenant)?;
     is_instance_admin(tx, user)?;
@@ -190,6 +193,7 @@ fn write_membership(
         )?)
     };
     let before = admins()?;
+    let held = held_rights(tx, &user_id, &tenant_id)?;
     tx.execute(
         "DELETE FROM memberships WHERE user_id = ?1 AND tenant_id = ?2",
         params![user_id, tenant_id],
@@ -216,7 +220,36 @@ fn write_membership(
     if before > 0 && admins()? == 0 && !access.can_manage_instance() {
         return Err(ControlError::LastAdmin);
     }
+    let rights = held_rights(tx, &user_id, &tenant_id)?;
+    if rights != held {
+        let data = json!({
+            "user": user_id, "role": rights.0, "accounts": rights.1, "role_before": held.0,
+            "accounts_before": held.1,
+        });
+        let actor = access.principal().to_string();
+        trail::record(tx, now, &actor, &[tenant_id], "rights_changed", &data)?;
+    }
     Ok(())
+}
+
+/// Le rôle d'un utilisateur chez un client (`none` : aucun) et les boîtes qui lui sont ouvertes.
+fn held_rights(tx: &Transaction<'_>, user: &str, tenant: &str) -> Result<(String, Vec<i64>)> {
+    let role = tx
+        .query_row(
+            "SELECT role FROM memberships WHERE user_id = ?1 AND tenant_id = ?2",
+            [user, tenant],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| "none".to_owned());
+    let accounts = tx
+        .prepare(
+            "SELECT account_id FROM account_grants
+             WHERE user_id = ?1 AND tenant_id = ?2 ORDER BY account_id",
+        )?
+        .query_map([user, tenant], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((role, accounts))
 }
 
 /// Comme `require_user_control`, puis applique `change` sans laisser un client sans
@@ -343,7 +376,19 @@ impl Control {
         let login = normalize_login(user.login)?;
         check_password(user.password)?;
         let hash = hash_password(&self.options.password_params, user.password)?;
-        self.write(|tx| insert_user(tx, &login, &hash, instance_admin, self.now()))
+        self.write(|tx| {
+            let id = insert_user(tx, &login, &hash, instance_admin, self.now())?;
+            if instance_admin {
+                self.record_user(
+                    tx,
+                    access,
+                    id,
+                    "instance_rights_changed",
+                    json!({ "admin": true }),
+                )?;
+            }
+            Ok(id)
+        })
     }
 
     /// Utilisateur créé avec son rôle chez un client, en une fois.
@@ -361,7 +406,7 @@ impl Control {
         let hash = hash_password(&self.options.password_params, user.password)?;
         self.write(|tx| {
             let id = insert_user(tx, &login, &hash, false, self.now())?;
-            write_membership(tx, access, tenant, id, Some((role, accounts)))?;
+            write_membership(tx, access, tenant, id, Some((role, accounts)), self.now())?;
             Ok(id)
         })
     }
@@ -374,7 +419,7 @@ impl Control {
         role: Option<(Role, &[AccountId])>,
     ) -> Result<()> {
         access.require(access.can_manage_users(tenant))?;
-        self.write(|tx| write_membership(tx, access, tenant, user, role))
+        self.write(|tx| write_membership(tx, access, tenant, user, role, self.now()))
     }
 
     /// À appeler quand un compte mail disparaît : son identifiant pourrait être réattribué.
@@ -410,20 +455,40 @@ impl Control {
         let id = user.to_string();
         self.write(|tx| {
             change_user(tx, access, user, || {
-                if let Some(value) = change.instance_admin {
+                if let Some(value) = change.instance_admin
+                    && value != is_instance_admin(tx, user)?
+                {
+                    // Tant qu'il l'est, tous les clients sont concernés : avant un retrait, après un ajout.
+                    let kind = "instance_rights_changed";
+                    if !value {
+                        self.record_user(tx, access, user, kind, json!({ "admin": false }))?;
+                    }
                     tx.execute(
                         "UPDATE users SET instance_admin = ?1 WHERE id = ?2",
                         params![value, id],
                     )?;
+                    if value {
+                        self.record_user(tx, access, user, kind, json!({ "admin": true }))?;
+                    }
                 }
                 if let Some(hash) = &hash {
                     replace_password(tx, user, hash)?;
+                    // Qui remplace le mot de passe d'un autre peut entrer à sa place.
+                    self.record_user(tx, access, user, "password_replaced", json!({}))?;
                 }
                 if let Some(disabled) = change.disabled {
-                    tx.execute(
-                        "UPDATE users SET disabled = ?1 WHERE id = ?2",
+                    let changed = tx.execute(
+                        "UPDATE users SET disabled = ?1 WHERE id = ?2 AND disabled <> ?1",
                         params![disabled, id],
                     )?;
+                    if changed > 0 {
+                        let kind = if disabled {
+                            "user_disabled"
+                        } else {
+                            "user_enabled"
+                        };
+                        self.record_user(tx, access, user, kind, json!({}))?;
+                    }
                     if disabled {
                         tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
                     }
@@ -463,7 +528,8 @@ impl Control {
         let hash = hash_password(&self.options.password_params, new)?;
         self.write(|tx| {
             attempt.succeeded(tx)?;
-            replace_password(tx, user, &hash)
+            replace_password(tx, user, &hash)?;
+            self.record_user(tx, access, user, "password_changed", json!({}))
         })
     }
 
@@ -486,10 +552,27 @@ impl Control {
     pub fn delete_user(&self, access: &Access, user: UserId) -> Result<()> {
         self.write(|tx| {
             change_user(tx, access, user, || {
+                self.record_user(tx, access, user, "user_deleted", json!({}))?;
                 tx.execute("DELETE FROM users WHERE id = ?1", [user.to_string()])?;
                 Ok(())
             })
         })
+    }
+
+    /// Au journal de chaque client que ce compte peut atteindre.
+    fn record_user(
+        &self,
+        tx: &Transaction<'_>,
+        access: &Access,
+        user: UserId,
+        kind: &str,
+        mut data: Value,
+    ) -> Result<()> {
+        let id = user.to_string();
+        let tenants = trail::reached(tx, &id)?;
+        data["user"] = Value::from(id);
+        let actor = access.principal().to_string();
+        trail::record(tx, self.now(), &actor, &tenants, kind, &data)
     }
 
     /// `tenant` à `None` : tous les utilisateurs, pour l'administrateur de l'instance.

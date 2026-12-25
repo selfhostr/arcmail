@@ -204,6 +204,16 @@ fn a_search_is_not_exported_before_the_index_is_complete() {
 /// L'index se perd juste après le contrôle : les pages suivantes viendraient d'un index vide.
 #[test]
 fn an_index_lost_during_an_export_shows_in_the_report() {
+    lose_the_index(false);
+}
+
+/// Le même accident ne laisse pas de ZIP : il n'y manquerait que sans le dire à qui l'ouvre.
+#[test]
+fn an_index_lost_during_an_export_leaves_no_zip() {
+    lose_the_index(true);
+}
+
+fn lose_the_index(zip: bool) {
     use std::os::unix::fs::PermissionsExt;
     let accident: Arc<Mutex<Option<Accident>>> = Arc::default();
     let w = World::with(|c| {
@@ -233,6 +243,22 @@ fn an_index_lost_during_an_export_shows_in_the_report() {
         mode(0o700);
         fs::write(index.join("meta.json"), b"{").unwrap();
     }));
+    if zip {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("export.zip");
+        let cancel = CancelFlag::default();
+        let result = w
+            .t()
+            .export_zip(&w.admin, &found("dossier"), &target, &cancel);
+        assert!(
+            matches!(result, Err(EngineError::IndexIncomplete)),
+            "{result:?}"
+        );
+        assert!(!target.exists());
+        let job = w.t().jobs(&w.admin, None, 1).unwrap().remove(0);
+        assert_eq!(job.state, JobState::Failed);
+        return;
+    }
     let export = || {
         let dir = tempfile::tempdir().unwrap();
         let cancel = CancelFlag::default();
@@ -397,6 +423,33 @@ fn a_cancelled_export_does_not_pass_for_a_complete_one() {
     assert_eq!(verify_manifest(dir.path()).unwrap().problems.len(), 1);
     let job = w.t().jobs(&w.admin, None, 1).unwrap().remove(0);
     assert_eq!(job.state, JobState::Failed);
+}
+
+#[test]
+fn a_zip_that_stops_halfway_does_not_exist() {
+    let (w, accident) = interrupted_world();
+    w.put(&[mail(1, "a", vec![]), mail(2, "b", vec![])]);
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("export.zip");
+    let all = request(ExportScope::Archive(w.archive), TransferFormat::Mbox);
+    // Le client coupe après le premier message.
+    let cancel = CancelFlag::default();
+    let flag = cancel.clone();
+    *accident.lock().unwrap() = Some(Box::new(move || flag.cancel()));
+    let result = w.t().export_zip(&w.admin, &all, &target, &cancel);
+    assert!(result.is_err(), "{result:?}");
+    assert!(!target.exists());
+    // Les droits ne se relisent plus après le dernier message.
+    let base = w.dir.path().join("control.sqlite");
+    *accident.lock().unwrap() = Some(Box::new(move || {
+        let db = rusqlite::Connection::open(base).unwrap();
+        db.execute_batch("ALTER TABLE account_grants RENAME TO absente")
+            .unwrap();
+    }));
+    let cancel = CancelFlag::default();
+    let result = w.t().export_zip(&w.admin, &all, &target, &cancel);
+    assert!(matches!(result, Err(EngineError::Control(_))), "{result:?}");
+    assert!(!target.exists(), "un ZIP d'un export en échec est resté");
 }
 
 #[test]

@@ -17,6 +17,9 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Part de la mémoire commune en dessous de laquelle un lot de tête n'attend pas : 1 Mio sur 256.
+const SMALL: u64 = 256;
+
 /// « Quelque chose a changé ». S'abonner avant de tester sa condition évite de manquer un réveil.
 pub(crate) struct Signal(watch::Sender<u64>);
 
@@ -39,7 +42,8 @@ impl Signal {
 ///
 /// Un compte télécharge d'avance dans la limite d'une part égale à celle des autres. Un lot de tête,
 /// lui, prend la place libre, quelle que soit sa part. S'il n'y en a plus, un seul à la fois
-/// dépasse : il finit toujours par être livré, donc personne ne reste bloqué.
+/// dépasse : il finit toujours par être livré, donc personne ne reste bloqué. Un tout petit lot de tête
+/// passe toujours : quelques gros messages lents n'arrêtent pas le courrier ordinaire des autres.
 #[derive(Clone)]
 pub struct MemoryPool(Arc<Pool>);
 
@@ -68,7 +72,8 @@ impl std::fmt::Debug for MemoryPool {
 }
 
 impl MemoryPool {
-    /// Le total peut dépasser `limit` d'un lot, soit au pire d'un message de la taille maximale.
+    /// Le total peut dépasser `limit` d'un lot, soit au pire d'un message de la taille maximale, et d'un
+    /// petit lot par dossier en cours.
     pub fn new(limit: u64) -> Self {
         Self(Arc::new(Pool {
             limit,
@@ -100,8 +105,9 @@ impl MemoryPool {
         let members = u64::try_from(state.members.len()).unwrap_or(u64::MAX);
         let share = self.0.limit / members.max(1);
         let fits = state.used.saturating_add(bytes) <= self.0.limit;
+        let small = head && bytes <= self.0.limit / SMALL;
         let allowed = if head {
-            fits || !state.overflow
+            fits || small || !state.overflow
         } else {
             fits && account.saturating_add(bytes) <= share
         };
@@ -109,10 +115,12 @@ impl MemoryPool {
             state.refused = true;
             return None;
         }
-        state.overflow |= !fits;
+        // Un petit lot ne prend pas la seule place en dépassement.
+        let over = !fits && !small;
+        state.overflow |= over;
         state.used = state.used.saturating_add(bytes);
         state.peak = state.peak.max(state.used);
-        Some(!fits)
+        Some(over)
     }
 
     fn resize(&self, from: u64, to: u64) {
@@ -521,6 +529,27 @@ mod tests {
         // Un compte parti ne compte plus.
         drop(b);
         assert!(a.try_reserve(100, false).is_some());
+    }
+
+    #[test]
+    fn small_heads_pass_even_when_two_big_ones_wait() {
+        let pool = MemoryPool::new(256 * 100);
+        let account = || {
+            let signal = Arc::new(Signal::new());
+            Budget::new(1 << 30, Some(pool.clone()), signal)
+        };
+        let (a, b, c) = (account(), account(), account());
+        let _first = a.try_reserve(25_000, true).unwrap();
+        let second = b.try_reserve(25_000, true).unwrap();
+        // Plein, et le dépassement est pris : seul un petit lot de tête passe encore.
+        assert!(c.try_reserve(101, true).is_none());
+        assert!(c.try_reserve(100, false).is_none());
+        let small = c.try_reserve(100, true).unwrap();
+        // Il ne rend pas en partant une place qu'il n'a pas prise.
+        drop(small);
+        assert!(c.try_reserve(101, true).is_none());
+        drop(second);
+        assert!(c.try_reserve(25_000, true).is_some());
     }
 
     #[test]

@@ -2,9 +2,10 @@
 
 use crate::crypto::{self, Secret, SecretKey};
 use crate::master::{self, MasterKey, MasterKeySource};
-use crate::{Access, Control, ControlError, Result};
-use arcmail_core::TenantId;
+use crate::{Access, Control, ControlError, Result, trail};
+use arcmail_core::{BlobHash, TenantId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::json;
 use std::fs;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -16,6 +17,10 @@ pub(crate) const PURGE_PENDING: &str = "purge_pending";
 const KEY_VERSION: i64 = 1;
 /// Fichier de la future clé pendant une rotation.
 const NEXT: &str = ".next";
+/// Copie de la clé actuelle, le temps de vérifier que son fichier se remplace.
+const REHEARSAL: &str = ".essai";
+/// Place à laisser en plus de ce que la rotation écrit.
+const ROTATION_MARGIN: u64 = 1 << 20;
 
 /// Portée d'un secret : la clé qui le chiffre.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,16 +175,30 @@ fn finish_rotation(source: &MasterKeySource, fingerprint: &[u8]) -> Result<Optio
     let next = master::sibling(path, NEXT);
     match master::read_key_file(&next)? {
         Some(key) if key.fingerprint().as_slice() == fingerprint => {
-            match fs::rename(&next, path) {
-                Ok(()) => master::sync_parent(path)?,
-                // Renommé à l'instant par un autre processus.
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(ControlError::io(path)(e)),
+            // Cette clé est la bonne, où qu'elle soit : ne pas pouvoir la ranger n'empêche pas d'ouvrir.
+            match put_in_place(&next, path) {
+                Ok(()) => tracing::warn!(
+                    "rotation de la clé maître terminée après une interruption : exporter la nouvelle clé de \
+                     secours (`arcmail key export`), l'ancienne n'ouvre plus ce serveur"
+                ),
+                Err(e) => tracing::error!(
+                    error = %e,
+                    file = %next.display(),
+                    "nouvelle clé maître employée depuis ce fichier, faute de pouvoir la mettre à sa place"
+                ),
             }
-            tracing::warn!("rotation de la clé maître terminée après une interruption");
             Ok(Some(key))
         }
         _ => Ok(None),
+    }
+}
+
+fn put_in_place(next: &Path, path: &Path) -> Result<()> {
+    match fs::rename(next, path) {
+        Ok(()) => master::sync_parent(path),
+        // Renommé à l'instant par un autre processus.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ControlError::io(path)(e)),
     }
 }
 
@@ -318,48 +337,102 @@ impl Control {
     }
 
     /// Rotation d'une clé gérée par Arcmail : nouvelle clé aléatoire. Les copies de secours
-    /// antérieures ne servent plus ; en refaire une.
-    pub fn rotate_master_key(&self, access: &Access) -> Result<()> {
+    /// antérieures ne servent plus.
+    ///
+    /// `show` reçoit la nouvelle dès qu'elle est la seule qui ouvre la base, avant tout ce qui peut encore
+    /// échouer. Une erreur veut donc dire que rien n'a changé ; ce qui reste à finir est rendu, et le sera à
+    /// la prochaine ouverture.
+    pub fn rotate_master_key(
+        &self,
+        access: &Access,
+        show: impl FnOnce(&Secret),
+    ) -> Result<Vec<String>> {
         access.require(access.can_manage_instance())?;
         let MasterKeySource::ManagedFile(path) = &self.source else {
             return Err(ControlError::ExternalMasterKey);
         };
+        self.require_replaceable(path)?;
         let new = MasterKey::generate()?;
         let next = master::sibling(path, NEXT);
-        self.rewrap_all(&new, || master::write_key_file(&next, &new))?;
+        let actor = access.principal().to_string();
+        self.rewrap_all(&actor, &new, || master::write_key_file(&next, &new))?;
+        show(&new.to_recovery_text());
         #[cfg(test)]
         self.crash_point(crash::AFTER_COMMIT)?;
-        match fs::rename(&next, path) {
-            Ok(()) => master::sync_parent(path)?,
-            // Un autre processus ouvert entre-temps a terminé la rotation à notre place.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let done = master::read_key_file(path)?
-                    .is_some_and(|k| k.fingerprint() == new.fingerprint());
-                if !done {
-                    return Err(ControlError::io(path)(e));
-                }
-            }
-            Err(e) => return Err(ControlError::io(path)(e)),
+        let mut left = Vec::new();
+        if let Err(e) = put_in_place(&next, path) {
+            left.push(format!("nouvelle clé restée dans {} : {e}", next.display()));
         }
-        self.purge_after_change()
+        left.extend(self.purge_after_change());
+        Ok(left)
     }
 
     /// Rotation vers une clé fournie par l'exploitant (variable ou fichier de secret). Il doit
-    /// l'avoir enregistrée AVANT d'appeler, puis la mettre à la place de l'ancienne.
-    pub fn rotate_master_key_to(&self, access: &Access, new: &MasterKey) -> Result<()> {
+    /// l'avoir enregistrée AVANT d'appeler, puis la mettre à la place de l'ancienne. `show` et ce qui est
+    /// rendu : voir [`Self::rotate_master_key`].
+    pub fn rotate_master_key_to(
+        &self,
+        access: &Access,
+        new: &MasterKey,
+        show: impl FnOnce(&Secret),
+    ) -> Result<Vec<String>> {
         access.require(access.can_manage_instance())?;
         if matches!(self.source, MasterKeySource::ManagedFile(_)) {
             return Err(ControlError::Invalid(
                 "clé gérée par Arcmail : utiliser la rotation simple",
             ));
         }
-        self.rewrap_all(new, || Ok(()))?;
-        self.purge_after_change()
+        self.rewrap_all(&access.principal().to_string(), new, || Ok(()))?;
+        show(&new.to_recovery_text());
+        Ok(self.purge_after_change().into_iter().collect())
+    }
+
+    /// Remplace le fichier de clé par lui-même : le seul essai qui dise si la nouvelle pourra prendre sa
+    /// place, et un arrêt n'importe où laisse la même clé.
+    fn require_replaceable(&self, path: &Path) -> Result<()> {
+        let refused = |why: String| ControlError::KeyFileNotReplaceable {
+            path: path.to_path_buf(),
+            why,
+        };
+        let kind = fs::symlink_metadata(path).map_err(ControlError::io(path))?;
+        if kind.is_symlink() {
+            return Err(refused("c'est un lien".into()));
+        }
+        let current = self.current_master(&self.conn())?;
+        let rehearsal = master::sibling(path, REHEARSAL);
+        master::write_key_file(&rehearsal, &current)?;
+        fs::rename(&rehearsal, path).map_err(|e| {
+            if let Err(e) = remove_if_present(&rehearsal) {
+                tracing::warn!(error = %e, "copie d'essai de la clé non effacée");
+            }
+            refused(e.to_string())
+        })?;
+        master::sync_parent(path)
+    }
+
+    /// La base est réécrite deux fois, dans son WAL puis à sa place.
+    fn require_room(&self) -> Result<()> {
+        let path = crate::db::path(&self.data_dir);
+        let size = |p: &Path| fs::metadata(p).map_or(0, |m| m.len());
+        let used = size(&path).saturating_add(size(&master::sibling(&path, "-wal")));
+        let needed = used.saturating_mul(3).saturating_add(ROTATION_MARGIN);
+        let free = arcmail_meta::premigration::free_space(&self.data_dir);
+        let free = free.map_err(ControlError::io(&self.data_dir))?;
+        if free < needed {
+            return Err(ControlError::NoRoomToRotate { free, needed });
+        }
+        Ok(())
     }
 
     /// Réemballe toutes les clés en une seule transaction. `before` s'exécute sous le verrou
     /// d'écriture.
-    fn rewrap_all(&self, new: &MasterKey, before: impl FnOnce() -> Result<()>) -> Result<()> {
+    fn rewrap_all(
+        &self,
+        actor: &str,
+        new: &MasterKey,
+        before: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.require_room()?;
         // Ses clés sont emballées par l'ancienne clé maître, qu'on abandonne peut-être parce
         // qu'elle a fui.
         self.drop_migration_copy()?;
@@ -390,25 +463,49 @@ impl Control {
             )?;
         }
         meta_set(&tx, FINGERPRINT, &new.fingerprint())?;
+        // Les sauvegardes d'avant demandent encore l'ancienne clé : chaque journal dit depuis quand.
+        let all = tx
+            .prepare("SELECT id FROM tenants WHERE deleted_at IS NULL")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let print = |key: &MasterKey| BlobHash(key.fingerprint()).to_string();
+        let data = json!({ "before": print(&old), "after": print(new) });
+        trail::record(&tx, self.now(), actor, &all, "master_key_rotated", &data)?;
         meta_set(&tx, PURGE_PENDING, b"1")?;
         #[cfg(test)]
         self.crash_point(crash::BEFORE_COMMIT)?;
-        tx.commit()?;
+        if let Err(e) = tx.commit() {
+            // L'erreur d'une synchronisation ne dit pas ce que la base a gardé : le lui demander.
+            let kept = meta_get(&conn, FINGERPRINT)?;
+            if kept.as_deref() != Some(&new.fingerprint()[..]) {
+                return Err(e.into());
+            }
+            tracing::error!(error = %e, "clé maître changée, malgré une erreur du disque");
+        }
         *self.master() = new.clone();
         Ok(())
     }
 
-    fn purge_after_change(&self) -> Result<()> {
-        if !self.purge_remnants()? {
-            tracing::warn!("anciennes clés encore présentes dans le WAL : purge à refaire");
-        }
-        Ok(())
+    /// Ce qui a empêché d'effacer les restes de l'ancienne clé. Jamais une erreur : la nouvelle est déjà la
+    /// seule bonne, et la prochaine ouverture réessaie.
+    fn purge_after_change(&self) -> Option<String> {
+        let why = match self.purge_remnants() {
+            Ok(true) => return None,
+            Ok(false) => "un autre lecteur tient la base".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        let left = format!(
+            "restes de l'ancienne clé pas encore effacés de control.sqlite ({why}) : nouvel essai à la \
+             prochaine ouverture"
+        );
+        tracing::warn!("{left}");
+        Some(left)
     }
 
     pub(crate) fn purge_if_pending(&self) -> Result<()> {
         let pending = meta_get(&self.conn(), PURGE_PENDING)?.is_some();
         if pending {
-            self.purge_after_change()?;
+            self.purge_after_change();
         }
         Ok(())
     }
@@ -417,6 +514,8 @@ impl Control {
     /// troncature du WAL). `false` : un autre lecteur l'empêche pour l'instant, à relancer ; la
     /// purge est aussi retentée à chaque ouverture.
     pub fn purge_remnants(&self) -> Result<bool> {
+        #[cfg(test)]
+        self.crash_point(crash::PURGE)?;
         let conn = self.conn();
         if let Err(e) = conn.execute_batch("VACUUM") {
             return busy_is_false(e);
@@ -446,4 +545,5 @@ pub(crate) mod crash {
     pub const AFTER_NEXT_FILE: u8 = 1;
     pub const BEFORE_COMMIT: u8 = 2;
     pub const AFTER_COMMIT: u8 = 3;
+    pub const PURGE: u8 = 4;
 }

@@ -9,10 +9,13 @@ use crate::{
     accounts::collect,
     clean,
     clock::deletion_time,
-    from_json, lock,
+    from_json,
+    ingest::forget_checkpoints,
+    lock,
     outbox::{NewEvent, push_events},
     retention::{
-        HELD, MAX_YEARS, PurgeReport, Removal, is_held, policy as retention, remove_instances,
+        HELD, MAX_YEARS, PurgeReport, Removal, Weight, is_held, policy as retention,
+        remove_instances,
     },
     to_json,
 };
@@ -275,6 +278,16 @@ fn survey(
     Ok(out)
 }
 
+/// Les empreintes n'écartent plus tout, ou plus rien, dans ces archives. Ce qu'elles ont écarté et qui est
+/// encore sur le serveur est sous le point de reprise : sans relecture, il n'en reviendrait jamais.
+pub(crate) fn reread_expired(conn: &Connection, which: &str, id: i64) -> Result<()> {
+    let any = "SELECT EXISTS (SELECT 1 FROM expired_messages)";
+    if conn.query_row(any, [], |r| r.get(0))? {
+        forget_checkpoints(conn, which, id)?;
+    }
+    Ok(())
+}
+
 /// Une présence examinée.
 struct Seen {
     row: Removal,
@@ -320,6 +333,10 @@ impl MetaDb {
             return Err(Error::Invalid("nombre d'années"));
         }
         self.write_urgent(|tx| {
+            // Une durée plus longue laisse revenir ce que la précédente écartait.
+            if find_policy(tx)?.is_some_and(|p| years > p.years) {
+                reread_expired(tx, "?1 = 0", 0)?;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO expiry_policy (id, years, confirmed_count, \
                  confirmed_bytes, confirmed_at) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -335,6 +352,7 @@ impl MetaDb {
         self.write_urgent(|tx| {
             let n = tx.execute("DELETE FROM expiry_policy", [])?;
             if n > 0 {
+                reread_expired(tx, "?1 = 0", 0)?;
                 push_events(tx, None, events)?;
             }
             Ok(n > 0)
@@ -431,10 +449,10 @@ impl MetaDb {
                 ExpiryCursor::at(archive)
             };
             let archive = ArchiveId(archive);
-            let Some(seen) = self.examine(tx, after, limit, cut)? else {
+            let Some((seen, full)) = self.examine(tx, after, limit, cut)? else {
                 return Ok(None);
             };
-            let whole = u32::try_from(seen.len()).unwrap_or(u32::MAX) >= limit;
+            let whole = full || u32::try_from(seen.len()).unwrap_or(u32::MAX) >= limit;
             let next = match seen.last() {
                 Some(last) if whole => ExpiryCursor {
                     archive: archive.0,
@@ -499,14 +517,14 @@ impl MetaDb {
     }
 
     /// Les présences assez vieilles qui suivent `after`, dans l'ordre des dates. `None` : une
-    /// écriture urgente attend.
+    /// écriture urgente attend. Le booléen : arrêté avant la fin, assez de pièces à effacer.
     fn examine(
         &self,
         conn: &Connection,
         after: ExpiryCursor,
         limit: u32,
         cut: Cutoffs,
-    ) -> Result<Option<Vec<Seen>>> {
+    ) -> Result<Option<(Vec<Seen>, bool)>> {
         let mut statement = conn.prepare_cached(&examined())?;
         let mut rows = statement.query(params![
             cut.old,
@@ -516,7 +534,8 @@ impl MetaDb {
             after.instance,
             limit
         ])?;
-        let mut out = Vec::new();
+        let mut out: Vec<Seen> = Vec::new();
+        let (mut weight, mut full) = (Weight::default(), false);
         while let Some(r) = rows.next()? {
             if self.must_yield() {
                 return Ok(None);
@@ -525,18 +544,24 @@ impl MetaDb {
             if ref_date >= cut.old {
                 break;
             }
+            let leaves = r.get(5)?;
+            let message = r.get(1)?;
             out.push(Seen {
                 row: Removal {
                     instance: r.get(0)?,
-                    message: r.get(1)?,
+                    message,
                     size: r.get(2)?,
                 },
                 raw_hash: BlobHash(r.get(3)?),
                 ref_date,
-                leaves: r.get(5)?,
+                leaves,
             });
+            if leaves && weight.add(conn, message)? {
+                full = true;
+                break;
+            }
         }
-        Ok(Some(out))
+        Ok(Some((out, full)))
     }
 
     /// Rangs des messages déjà supprimés pour leur âge, à ne pas archiver de nouveau. Vide si

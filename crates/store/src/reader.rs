@@ -136,6 +136,12 @@ impl PackReader {
         Self::from_file(File::open(path)?, path.to_path_buf(), key)
     }
 
+    /// Comme [`Self::open`], sur un fichier que l'appelant a ouvert lui-même. `path` ne sert qu'aux
+    /// messages.
+    pub fn open_file(file: File, path: impl Into<PathBuf>, key: &TenantKey) -> Result<Self> {
+        Self::from_file(file, path.into(), key)
+    }
+
     pub(crate) fn from_file(file: File, path: PathBuf, key: &TenantKey) -> Result<Self> {
         let keys = Keys::derive(key);
         let len = file.metadata()?.len();

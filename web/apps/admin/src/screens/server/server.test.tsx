@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { screen, waitFor, within } from '@testing-library/react';
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import { HttpResponse, http } from 'msw';
 import { describe, expect, it } from 'vitest';
 import { CABINET, open, setupApp } from '../accounts/test-utils.tsx';
@@ -17,6 +17,7 @@ const done = {
   last_success_at: '2026-12-22T02:00:00Z',
   next_at: '2026-12-23T02:00:00Z',
   missing: [],
+  copies: { checked: 9, repaired: 0, damaged: 0, damaged_snapshots: [] },
 };
 
 describe('lignes de sauvegarde', () => {
@@ -38,6 +39,12 @@ describe('lignes de sauvegarde', () => {
       'Prévue',
     ]);
     expect(states({ last_success_at: null })).toEqual(['Prévue']);
+    // Un pack perdu, sans client absent : elle ne passe pas pour réussie.
+    expect(states({ outcome: 'partial', last_finished_at: '2026-12-22T03:00:00Z' })).toEqual([
+      'Incomplète',
+      'Réussie',
+      'Prévue',
+    ]);
   });
 });
 
@@ -85,6 +92,46 @@ describe('page Serveur', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Restaurer' });
     expect(dialog.textContent).toContain('arcmail backup restore');
     expect(dialog.textContent).toContain('arcmail key export');
+  });
+
+  it('dit ce qui s’est abîmé sur le disque de sauvegarde', async () => {
+    open('/server');
+    await screen.findByText(/^1 copie abîmée refaite, la dernière /, {}, slow);
+    const damaged = { checked: 9, repaired: 1, damaged: 2, damaged_snapshots: [] as string[] };
+    server.use(http.get('*/api/v1/backup', () => HttpResponse.json({ ...done, copies: damaged })) as never);
+    cleanup();
+    open('/server');
+    await screen.findByText('2 copies abîmées sur le disque de sauvegarde', {}, slow);
+    damaged.damaged_snapshots = ['20261220T020000Z'];
+    cleanup();
+    open('/server');
+    await screen.findByText('1 ancienne sauvegarde abîmée sur le disque', {}, slow);
+  });
+
+  it('une instance restaurée ne sauvegarde qu’après une décision', async () => {
+    const user = open('/server', 'admin', 'restored');
+    const list = await todo();
+    await user.click(
+      await within(list).findByRole('button', { name: /^Décider : Sauvegardes arrêtées/ }, slow),
+    );
+    const dialog = await screen.findByRole('alertdialog', {}, slow);
+    await waitFor(() => expect(dialog.textContent).toContain('/sauvegardes/arcmail'), slow);
+    await user.click(within(dialog).getByRole('button', { name: 'Elle est arrêtée' }));
+    await waitFor(() => expect(list.textContent).not.toContain('Sauvegardes arrêtées'), slow);
+  });
+
+  it('fait relire les accès revenus avec une restauration, jetons révoqués par défaut', async () => {
+    const user = open('/server', 'admin', 'restored');
+    const list = await todo();
+    await user.click(await within(list).findByRole('button', { name: /^Vérifier : Accès revenus/ }, slow));
+    const dialog = await screen.findByRole('alertdialog', {}, slow);
+    const people = await within(dialog).findByRole('list', { name: 'Peuvent se connecter' }, slow);
+    expect(people.textContent).toContain('camille.aubert');
+    const token = within(dialog).getByRole('checkbox', { name: 'Sauvegarde externe' }) as HTMLInputElement;
+    expect(token.checked).toBe(false);
+    await user.click(within(dialog).getByRole('button', { name: 'C’est vérifié' }));
+    await screen.findByText(/jeton révoqué|jetons révoqués/, {}, slow);
+    await waitFor(() => expect(list.textContent).not.toContain('Accès revenus'), slow);
   });
 
   it('ne dit jamais « rien à traiter » quand une partie n’a pas été lue', async () => {

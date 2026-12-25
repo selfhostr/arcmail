@@ -1,5 +1,6 @@
 use crate::{
     Error, MetaDb, Result, clean, from_json,
+    ingest::forget_checkpoints,
     outbox::{NewEvent, push_events},
     to_json,
 };
@@ -324,6 +325,10 @@ impl MetaDb {
         events: &[NewEvent],
     ) -> Result<()> {
         self.write(|tx| {
+            let mailbox = "SELECT host, port, username FROM accounts WHERE id = ?1";
+            let before: Option<(String, u32, String)> = tx
+                .query_row(mailbox, [id.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?;
             let n = tx
                 .execute(
                     "UPDATE accounts SET name = ?2, address = ?3, host = ?4, port = ?5, \
@@ -344,6 +349,15 @@ impl MetaDb {
                 .map_err(|e| unique(e, "nom de compte"))?;
             if n == 0 {
                 return Err(Error::NotFound("compte"));
+            }
+            // Une autre boîte peut porter les mêmes numéros : là où on s'était arrêté ne vaut plus rien.
+            let same = |(host, port, user): &(String, u32, String)| {
+                *host == *clean(&a.host)
+                    && *port == u32::from(a.port)
+                    && *user == *clean(&a.username)
+            };
+            if before.is_some_and(|b| !same(&b)) {
+                forget_checkpoints(tx, "a.account_id = ?1", id.0)?;
             }
             push_events(tx, Some(id.0), events)?;
             Ok(())
@@ -533,12 +547,12 @@ impl MetaDb {
                             server_name: r.get(2)?,
                             delimiter: r.get(3)?,
                         },
-                        checkpoint: validity
-                            .zip(last)
-                            .map(|(uid_validity, last_uid)| Checkpoint {
-                                uid_validity,
-                                last_uid,
-                            }),
+                        // Oublié, il se relit depuis le début ; sans numérotation, le dossier vient
+                        // d'un import.
+                        checkpoint: validity.map(|uid_validity| Checkpoint {
+                            uid_validity,
+                            last_uid: last.unwrap_or(0),
+                        }),
                         gone_at: r.get(6)?,
                     })
                 },

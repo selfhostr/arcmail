@@ -9,7 +9,7 @@ import { expiryHandlers } from './expiry.ts';
 import { servesConsultation } from './port.ts';
 import { mustEnroll, twoFactorHandlers } from './two-factor.ts';
 
-export type Scenario = '' | 'empty' | 'error' | 'slow' | 'fresh' | 'refused';
+export type Scenario = '' | 'empty' | 'error' | 'slow' | 'fresh' | 'refused' | 'restored';
 
 let data: Data = buildData();
 let sessionUser: string | null = null;
@@ -355,11 +355,11 @@ export const handlers: RequestHandler[] = [
     // Comme le serveur : le nouveau d'abord, puis l'actuel (422, la session reste bonne) ; réussi, toutes les
     // sessions tombent, celle-ci comprise.
     const length = [...change.new].length;
-    if (length < 10 || length > 1024) {
+    if (length < 12 || length > 1024) {
       return fail(
         422,
         'invalid_value',
-        'valeur refusée : le mot de passe doit faire de 10 à 1024 caractères',
+        'valeur refusée : le mot de passe doit faire de 12 à 1024 caractères',
       );
     }
     if (change.current !== user.password) return fail(422, 'invalid_value', 'mot de passe actuel incorrect');
@@ -695,6 +695,7 @@ export const handlers: RequestHandler[] = [
       id,
       tenant: c.tenant,
       accounts: [],
+      suspended: false,
       created_by: c.user.login,
       created_at: new Date().toISOString(),
     });

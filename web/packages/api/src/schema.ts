@@ -263,6 +263,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/backup/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * L'administrateur dit de sauvegarder dans le dossier réglé alors qu'il est vide, ou qu'une autre copie de
+         *     l'instance s'en servait (`held` de `GET /backup`). Aucune sauvegarde n'est lancée.
+         */
+        post: operations["resume_backup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/clock": {
         parameters: {
             query?: never;
@@ -342,6 +362,24 @@ export interface paths {
         get: operations["openapi_document"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/restored-access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Les accès qu'une restauration complète a ramenés, tant que personne ne les a relus. `null` sinon. */
+        get: operations["restored_access"];
+        put?: never;
+        /** L'administrateur a relu utilisateurs et jetons. Retirer un utilisateur se fait par les routes habituelles. */
+        post: operations["settle_restored_access"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1122,7 +1160,8 @@ export interface paths {
         put?: never;
         /**
          * Essaie des réglages pas encore enregistrés, sans rien enregistrer ni archiver. Dix essais par
-         *     minute et soixante par heure et par client, essais des comptes enregistrés compris.
+         *     minute et soixante par heure et par client. Comptent aussi les essais des comptes enregistrés, et
+         *     chaque connexion ratée d'un compte qui n'a encore jamais marché avec ses réglages.
          */
         post: operations["imap_test"];
         delete?: never;
@@ -1856,6 +1895,8 @@ export interface components {
             /** Format: date-time */
             revoked_at?: string | null;
             role: components["schemas"]["Role"];
+            /** @description Revenu d'une sauvegarde : refusé tant que l'administrateur de l'instance ne l'a pas relu. */
+            suspended: boolean;
         };
         Archive: {
             /** Format: int64 */
@@ -1981,9 +2022,65 @@ export interface components {
             /** Format: int32 */
             keep_days: number;
         };
+        /** @description Les copies de packs, partagées par toutes les sauvegardes du dossier réglé et relues par roulement. */
+        BackupCopies: {
+            /**
+             * Format: int64
+             * @description Copies relues au moins une fois.
+             */
+            checked: number;
+            /**
+             * Format: int64
+             * @description Copies abîmées que l'original ne permet pas de refaire.
+             */
+            damaged: number;
+            /**
+             * @description Sauvegardes gardées dont un fichier propre (base, journal, pack encore ouvert) s'est abîmé. Rien ne
+             *     les refait.
+             */
+            damaged_snapshots: string[];
+            /** Format: date-time */
+            last_repair?: string | null;
+            /**
+             * Format: date-time
+             * @description La plus ancienne relecture.
+             */
+            oldest_check?: string | null;
+            /**
+             * Format: int64
+             * @description Copies trouvées abîmées sur le support, puis refaites depuis l'original.
+             */
+            repaired: number;
+        };
+        BackupHeld: {
+            destination: string;
+            /**
+             * @description `emptied` : le dossier a déjà servi et il est vide. `restored` : l'instance vient d'une restauration,
+             *     l'originale s'en sert peut-être encore. `taken` : une instance restaurée l'a repris.
+             * @example emptied
+             */
+            reason: string;
+        };
+        BackupResume: {
+            /** @description Le dossier réglé, tel qu'il a été montré. */
+            destination: string;
+        };
         BackupStatus: components["schemas"]["MaintenanceTaskStatus"] & {
+            copies: components["schemas"]["BackupCopies"];
+            held?: components["schemas"]["BackupHeld"] | null;
             /** @description Clients dont la dernière sauvegarde du dossier réglé ne contient rien. */
             missing: components["schemas"]["MissingFromBackup"][];
+        };
+        /** @description Le même que celui de la ligne de commande. */
+        BackupVerdict: {
+            label: string;
+            /**
+             * @description `faithful` : rien ne manque par rapport à la dernière sauvegarde. `incomplete`. `damaged`.
+             * @example faithful
+             */
+            outcome: string;
+            /** @description Ce qui manque, ou ne va pas. */
+            reasons: string[];
         };
         BodyText: {
             /** @description Texte seul, HTML converti. */
@@ -2013,7 +2110,7 @@ export interface components {
         };
         CleanupFailure: {
             /**
-             * @description `auth`, `connection`, `no_uid_plus`, `refused`, `inconsistent`, `unexpected`,
+             * @description `auth`, `address`, `connection`, `no_uid_plus`, `refused`, `inconsistent`, `unexpected`,
              *     `account_changed`, `restored`, `backup`, `clock`, `stopped` ou `internal`.
              * @example no_uid_plus
              */
@@ -2758,7 +2855,10 @@ export interface components {
         };
         MessagePage: {
             items: components["schemas"]["MessageSummary"][];
-            /** @description À repasser en `cursor` pour la page suivante. Absent : fin. */
+            /**
+             * @description À repasser en `cursor` pour la page suivante. Absent : fin. Une page peut être plus courte que
+             *     `limit` sans être la dernière.
+             */
             next?: string | null;
         };
         MessageSummary: {
@@ -2772,6 +2872,7 @@ export interface components {
             flags: string[];
             /** Format: int64 */
             folder: number;
+            /** @description Vingt au plus, comme `to`. */
             from: components["schemas"]["EmailAddress"][];
             has_attachments: boolean;
             /**
@@ -2788,6 +2889,7 @@ export interface components {
             sent_at?: string | null;
             /** Format: int64 */
             size: number;
+            /** @description Le début, mille octets au plus. L'objet entier est dans la fiche. */
             subject: string;
             /**
              * Format: int32
@@ -2873,8 +2975,46 @@ export interface components {
             seq: number;
         };
         RestoreInput: {
+            /**
+             * @description Remettre tout ce qui est sain malgré un pack abîmé dans la sauvegarde. Sans lui, un dégât la fait
+             *     refuser.
+             */
+            accept_damage?: boolean;
             /** @description Une sauvegarde par son nom. Sans lui, la plus récente qui contient le client. */
             snapshot?: string | null;
+        };
+        RestoredAccess: {
+            /**
+             * Format: date-time
+             * @description Mots de passe, droits et utilisateurs sont ceux de cette date.
+             */
+            backed_up_at: string;
+            /** Format: date-time */
+            restored_at: string;
+            /** @description Refusés jusqu'à `POST /restored-access`. */
+            tokens: components["schemas"]["RestoredToken"][];
+            /** @description Ceux qui peuvent se connecter. */
+            users: components["schemas"]["RestoredUser"][];
+        };
+        RestoredAccessInput: {
+            /** @description Jetons à remettre en service. Les autres jetons suspendus sont révoqués. */
+            keep: string[];
+        };
+        RestoredToken: {
+            id: string;
+            /** Format: date-time */
+            last_used_at?: string | null;
+            name: string;
+            role: components["schemas"]["Role"];
+            tenant: string;
+            tenant_name: string;
+        };
+        RestoredUser: {
+            id: string;
+            instance_admin: boolean;
+            login: string;
+            /** @description Noms des clients où il a un rôle. */
+            tenants: string[];
         };
         Retention: {
             /**
@@ -3060,7 +3200,11 @@ export interface components {
         Settings: {
             /** @description Origines web autorisées à appeler l'API (`https://hote[:port]`). */
             cors_origins: string[];
-            /** @description Réseaux (CIDR) où un serveur IMAP peut se trouver. Vide : aucune restriction. */
+            /**
+             * @description Réseaux (CIDR) où un serveur IMAP peut se trouver. Vide : les adresses publiques seulement.
+             *     Rempli : ceux-là seulement. Une adresse interne, d'horodatage comprise, doit être dans un réseau
+             *     lui-même interne : `0.0.0.0/0` n'ouvre que les adresses publiques.
+             */
             imap_allowed_networks: string[];
             /** @description Faux : aucun nettoyage de boîte, chez aucun client. */
             mailbox_cleanup: boolean;
@@ -3105,10 +3249,16 @@ export interface components {
             timestamp_url?: string | null;
             trusted_proxies?: string[] | null;
         };
+        SettledAccess: {
+            /** Format: int64 */
+            kept: number;
+            /** Format: int64 */
+            revoked: number;
+        };
         SetupRequest: {
             /** @example admin@example.ch */
             login: string;
-            /** @description Dix caractères au moins. */
+            /** @description Douze caractères au moins. */
             password: string;
             /** @description Jeton à usage unique écrit par le serveur au premier démarrage. */
             token: string;
@@ -3286,6 +3436,7 @@ export interface components {
             set_aside?: string | null;
             snapshot: string;
             tenant: string;
+            verdict?: components["schemas"]["BackupVerdict"] | null;
             /** @description Archives revenues, gels et rétention à refaire. */
             warnings: string[];
         };
@@ -3831,6 +3982,35 @@ export interface operations {
             };
         };
     };
+    resume_backup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BackupResume"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     all_clocks: {
         parameters: {
             query?: never;
@@ -3989,6 +4169,64 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    restored_access: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoredAccess"] | null;
+                };
+            };
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    settle_restored_access: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestoredAccessInput"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SettledAccess"];
                 };
             };
             default: {

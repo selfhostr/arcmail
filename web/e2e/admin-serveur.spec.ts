@@ -26,6 +26,19 @@ for (const theme of THEMES) {
       .selectOption({ label: '1 heure' });
     await expect(page.getByText('Enregistré')).toBeVisible();
     await shot(page, 'admin-reglages-avance', theme);
+
+    await page.goto(`${APPS.admin}/server?mock=restored`);
+    const list = page.getByRole('list', { name: 'À traiter' });
+    await expect(list).toContainText('Sauvegardes arrêtées');
+    await shot(page, 'admin-serveur-restaure', theme);
+    await page.getByRole('button', { name: /^Décider/ }).click();
+    await expect(page.getByRole('alertdialog')).toContainText('/sauvegardes/arcmail');
+    await shot(page, 'admin-dossier-sauvegarde', theme);
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: /^Vérifier : Accès/ }).click();
+    await expect(page.getByRole('checkbox').first()).toBeVisible();
+    await shot(page, 'admin-acces-restaures', theme);
+    await page.keyboard.press('Escape');
     expect(errors).toEqual([]);
   });
 }

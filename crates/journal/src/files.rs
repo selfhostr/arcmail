@@ -2,6 +2,7 @@
 
 use crate::{
     error::{Context, Result},
+    folder::{open_plain, read_at_most},
     format::MAX_LINE,
 };
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -130,15 +131,8 @@ pub(crate) fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathB
     Ok(path)
 }
 
-/// Lit un petit fichier annexe (sceau, jeton, rapport) en refusant au-delà de `max` octets.
+/// Lit un petit fichier annexe (sceau, jeton, rapport) en refusant au-delà de `max` octets. Le
+/// journal lu est parfois celui d'une sauvegarde : un lien ou un tube n'y est pas ouvert.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    File::open(path)?.take(max + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > max {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "fichier trop gros",
-        ));
-    }
-    Ok(buf)
+    read_at_most(open_plain(path)?, max)
 }

@@ -1,19 +1,46 @@
 //! Connexion, authentification et les quelques commandes de lecture.
 
 use crate::{
-    ADDRESS_REFUSED, Auth, CancelToken, ImapConfig, ImapError, Security, SpecialUse,
+    Auth, CancelToken, ImapConfig, ImapError, Security, SpecialUse,
+    date::parse_internal_date,
     folders::FolderInfo,
+    networks::may_contact,
+    ownership::{Namespaces, Spaces},
     tls, utf7,
-    wire::{Arg, Completion, Status, Transport, Wire, WireError, parse},
+    wire::{Arg, Completion, Limits, Status, Transport, Wire, WireError, parse},
 };
-use arcmail_core::FolderPath;
-use async_imap::imap_proto::{AttributeValue, MailboxDatum, NameAttribute, Response, ResponseCode};
+use arcmail_core::{Described, FolderPath};
+use async_imap::imap_proto::{
+    AttributeValue, MailboxDatum, MessageSection, NameAttribute, Response, ResponseCode,
+    SectionPath, StatusAttribute,
+};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use rustls::pki_types::ServerName;
-use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 use tokio::{net::TcpStream, time::timeout};
 use tokio_rustls::TlsConnector;
+
+/// Au-delà, un nom ou une liste ne vient pas d'une boîte mail. Chaque niveau d'un chemin coûte une
+/// chaîne en mémoire, chaque dossier un rapport et des lignes en base.
+const MAX_NAME: usize = 1000;
+const MAX_LEVELS: usize = 100;
+const MAX_FOLDERS: usize = 20_000;
+/// Drapeaux gardés par message. Leur perte ne vaut pas de refuser le message.
+const MAX_FLAGS: usize = 100;
+const MAX_FLAG_BYTES: usize = 4096;
+/// Ce qui entoure les corps dans la réponse à un FETCH : tailles, dates, drapeaux.
+const AROUND: u64 = 2 * 1024 * 1024;
+
+/// Ce que `STATUS` dit d'un dossier sans l'ouvrir.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FolderStatus {
+    pub uid_validity: u32,
+    pub uid_next: u32,
+    pub messages: u32,
+}
 
 pub(crate) struct Selected {
     pub uid_validity: u32,
@@ -60,12 +87,16 @@ async fn dial(config: &ImapConfig) -> Result<TcpStream, ImapError> {
     .map_err(|_| ImapError::Dns("délai dépassé".into()))?
     .map_err(|e| ImapError::Dns(e.to_string()))?;
     let mut last = ImapError::Dns("aucune adresse".into());
+    let mut tried = false;
     for address in addresses {
         // L'adresse contrôlée est celle qu'on joint : un second appel DNS n'y change rien.
-        if !allowed(config, address.ip()) {
-            last = ImapError::Config(ADDRESS_REFUSED.into());
+        if !may_contact(&config.allowed_networks, address.ip()) {
+            if !tried {
+                last = ImapError::AddressRefused;
+            }
             continue;
         }
+        tried = true;
         match timeout(config.connect_timeout, TcpStream::connect(address)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => last = ImapError::Connect(e.to_string()),
@@ -73,16 +104,6 @@ async fn dial(config: &ImapConfig) -> Result<TcpStream, ImapError> {
         }
     }
     Err(last)
-}
-
-fn allowed(config: &ImapConfig, address: IpAddr) -> bool {
-    // `::ffff:10.0.0.1` est l'IPv4 10.0.0.1.
-    let address = address.to_canonical();
-    config.allowed_networks.is_empty()
-        || config
-            .allowed_networks
-            .iter()
-            .any(|net| net.contains(&address))
 }
 
 async fn wrap_tls(
@@ -154,6 +175,7 @@ impl Session {
             let mut wire = Wire::new(stream, cancel.clone(), secrets.clone());
             wire.io_timeout = config.io_timeout;
             wire.command_timeout = config.command_timeout;
+            wire.min_rate = config.min_rate;
             wire
         };
         let tcp: Box<dyn Transport> = Box::new(dial(config).await?);
@@ -252,7 +274,12 @@ impl Session {
                             NameAttribute::Extension(e) => e.eq_ignore_ascii_case("\\NonExistent"),
                             _ => false,
                         });
-                        if !skip {
+                        if !skip && !reasonable(&data.name, data.delimiter.as_deref()) {
+                            unreadable += 1;
+                        } else if !skip {
+                            if folders.len() >= MAX_FOLDERS {
+                                return Err(WireError::Protocol("trop de dossiers"));
+                            }
                             // L'analyseur laisse les échappements des chaînes entre guillemets.
                             let literal = frame.windows(3).any(|w| w == b"}\r\n");
                             let quoted = !literal && frame.ends_with(b"\"\r\n");
@@ -283,6 +310,89 @@ impl Session {
             folders,
             unreadable,
         })
+    }
+
+    /// Les espaces du serveur (RFC 2342).
+    pub async fn namespaces(&mut self) -> Result<Spaces, WireError> {
+        if !self.capabilities.contains("NAMESPACE") {
+            return Ok(Spaces::Silent);
+        }
+        let mut said = Vec::new();
+        let done = self
+            .wire
+            .command(&[Arg::Raw("NAMESPACE")], |frame| {
+                if frame.len() >= 12 && frame[..12].eq_ignore_ascii_case(b"* NAMESPACE ") {
+                    said.push(Namespaces::parse(&frame[12..]));
+                }
+                Ok(())
+            })
+            .await?;
+        // Deux réponses se contrediraient peut-être.
+        let one = said.len() == 1 && done.status == Status::Ok;
+        let told = said.pop().flatten().filter(|_| one);
+        Ok(told.map_or(Spaces::Unclear, Spaces::Told))
+    }
+
+    /// Nos droits (RFC 4314) sur chacun de ces dossiers. `None` : refusé ou illisible.
+    pub async fn rights(&mut self, names: &[&str]) -> Result<Vec<Option<String>>, WireError> {
+        let commands: Vec<_> = names
+            .iter()
+            .map(|name| vec![Arg::Raw("MYRIGHTS"), Arg::Str(name)])
+            .collect();
+        let mut rights = vec![None; names.len()];
+        let done = self
+            .wire
+            .batch(&commands, |at, frame| {
+                if frame.len() >= 11 && frame[..11].eq_ignore_ascii_case(b"* MYRIGHTS ") {
+                    // Les droits viennent en dernier ; le nom, devant, peut contenir n'importe quoi.
+                    let line = frame.trim_ascii_end();
+                    let last = line.rsplit(|b| *b == b' ').next().unwrap_or_default();
+                    let text = String::from_utf8_lossy(last).trim_matches('"').to_owned();
+                    rights[at] = Some(text);
+                }
+                Ok(())
+            })
+            .await?;
+        for (at, end) in done.iter().enumerate() {
+            if end.status != Status::Ok {
+                rights[at] = None;
+            }
+        }
+        Ok(rights)
+    }
+
+    /// L'état de ces dossiers, demandé d'un coup. `None` : refus, réponse absente, double, incomplète ou
+    /// pour un autre dossier. Le dossier s'ouvre alors comme si rien n'avait été demandé.
+    pub async fn statuses(
+        &mut self,
+        names: &[&str],
+    ) -> Result<Vec<Option<FolderStatus>>, WireError> {
+        let what = "(MESSAGES UIDNEXT UIDVALIDITY)";
+        let commands: Vec<_> = names
+            .iter()
+            .map(|name| vec![Arg::Raw("STATUS"), Arg::Str(name), Arg::Raw(what)])
+            .collect();
+        let mut said: Vec<Vec<Option<FolderStatus>>> = vec![Vec::new(); names.len()];
+        let done = self
+            .wire
+            .batch(&commands, |at, frame| {
+                if frame.len() >= 9 && frame[..9].eq_ignore_ascii_case(b"* STATUS ") {
+                    said[at].push(match parse(frame) {
+                        Some(Response::MailboxData(MailboxDatum::Status { mailbox, status })) => {
+                            let same = same_folder(&mailbox, names[at]);
+                            read_status(&status).filter(|_| same)
+                        }
+                        _ => None,
+                    });
+                }
+                Ok(())
+            })
+            .await?;
+        let one = |(end, said): (&Completion, Vec<_>)| match said.as_slice() {
+            [status] if end.status == Status::Ok => *status,
+            _ => None,
+        };
+        Ok(done.iter().zip(said).map(one).collect())
     }
 
     /// `Ok(Err(raison))` : le serveur refuse ce dossier, la connexion reste bonne.
@@ -319,6 +429,7 @@ impl Session {
     pub async fn uid_search(&mut self, set: &str) -> Result<Result<Vec<u32>, String>, WireError> {
         let mut uids = Vec::new();
         let command = format!("UID SEARCH UID {set}");
+        self.wire.limits = Limits::search();
         let done = self
             .wire
             .command(&[Arg::Raw(&command)], |frame| {
@@ -346,7 +457,6 @@ impl Session {
     pub async fn fetch_sizes(&mut self, set: &str) -> Result<HashMap<u32, u32>, WireError> {
         let mut sizes = HashMap::new();
         let command = format!("UID FETCH {set} (UID RFC822.SIZE)");
-        self.wire.max_literal = 1024 * 1024;
         self.wire
             .command(&[Arg::Raw(&command)], |frame| {
                 if let Some(Response::Fetch(_, attributes)) = parse(frame) {
@@ -369,6 +479,52 @@ impl Session {
         Ok(sizes)
     }
 
+    /// Taille, date et Message-ID de ces UID, sans leur contenu. Un UID absent du résultat, ou décrit de
+    /// travers, ne se compare à rien : il sera téléchargé.
+    pub async fn describe(&mut self, set: &str) -> Result<Vec<Described>, WireError> {
+        let mut found = HashMap::new();
+        let what = "RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]";
+        let command = format!("UID FETCH {set} (UID {what})");
+        let done = self
+            .wire
+            .command(&[Arg::Raw(&command)], |frame| {
+                let Some(Response::Fetch(_, attributes)) = parse(frame) else {
+                    return Ok(());
+                };
+                let (mut one, mut named, mut header) = (Described::default(), false, false);
+                for a in attributes {
+                    match a {
+                        AttributeValue::Uid(v) => (one.uid, named) = (v, true),
+                        AttributeValue::Rfc822Size(v) => one.size = Some(v),
+                        AttributeValue::InternalDate(d) => {
+                            one.internal_date = parse_internal_date(&d);
+                        }
+                        AttributeValue::BodySection {
+                            section: Some(SectionPath::Full(MessageSection::Header)),
+                            data,
+                            ..
+                        } => {
+                            header = true;
+                            one.message_id = data.unwrap_or_default().into_owned();
+                        }
+                        _ => {}
+                    }
+                }
+                // Un simple changement de drapeaux n'est pas une description.
+                if named && header && one.size.is_some() {
+                    found.insert(one.uid, one);
+                }
+                Ok(())
+            })
+            .await?;
+        if done.status != Status::Ok {
+            return Ok(Vec::new());
+        }
+        let mut found: Vec<Described> = found.into_values().collect();
+        found.sort_unstable_by_key(|d| d.uid);
+        Ok(found)
+    }
+
     /// Corps des UID demandés. `budget` borne le total reçu, même si le serveur ment sur les
     /// tailles. Les réponses non sollicitées sont ignorées ou fusionnées.
     pub async fn fetch_bodies(
@@ -382,7 +538,11 @@ impl Session {
         let mut found: HashMap<u32, Fetched> = HashMap::new();
         let mut received = 0u64;
         let command = format!("UID FETCH {set} (UID RFC822.SIZE INTERNALDATE FLAGS BODY.PEEK[])");
-        self.wire.max_literal = max_message;
+        self.wire.limits = Limits {
+            literal: max_message,
+            answer: budget.saturating_add(AROUND),
+            ..Limits::default()
+        };
         let done = self
             .wire
             .command(&[Arg::Raw(&command)], |frame| {
@@ -406,12 +566,13 @@ impl Session {
                             entry.internal_date = Some(d.into_owned())
                         }
                         AttributeValue::Flags(f) => {
-                            entry.flags = f.into_iter().map(|f| f.replace('\0', "")).collect()
+                            entry.flags = kept_flags(uid, &f);
                         }
+                        // Avec un décalage, ce n'est qu'un morceau : le message reste sans contenu.
                         AttributeValue::BodySection {
                             section: None,
+                            index: None,
                             data: Some(data),
-                            ..
                         } => {
                             let length = u64::try_from(data.len()).unwrap_or(u64::MAX);
                             received = received.saturating_add(length);
@@ -443,8 +604,66 @@ impl Session {
     }
 }
 
+/// Le nom que le serveur répète est-il celui qu'on a demandé ? L'analyseur laisse les échappements.
+fn same_folder(said: &str, asked: &str) -> bool {
+    said == asked
+        || unescape(said) == asked
+        || (said.eq_ignore_ascii_case("INBOX") && asked.eq_ignore_ascii_case("INBOX"))
+}
+
+/// `None` s'il manque un des trois nombres, ou s'il est donné deux fois.
+fn read_status(attributes: &[StatusAttribute]) -> Option<FolderStatus> {
+    let only = |pick: fn(&StatusAttribute) -> Option<u32>| {
+        let mut found = attributes.iter().filter_map(pick);
+        found.next().filter(|_| found.next().is_none())
+    };
+    Some(FolderStatus {
+        uid_validity: only(|a| match a {
+            StatusAttribute::UidValidity(v) => Some(*v),
+            _ => None,
+        })?,
+        uid_next: only(|a| match a {
+            StatusAttribute::UidNext(v) => Some(*v),
+            _ => None,
+        })?,
+        messages: only(|a| match a {
+            StatusAttribute::Messages(v) => Some(*v),
+            _ => None,
+        })?,
+    })
+}
+
+/// Un nom qu'une boîte mail peut porter.
+fn reasonable(name: &str, delimiter: Option<&str>) -> bool {
+    let levels = match delimiter.filter(|d| !d.is_empty()) {
+        Some(d) => name.matches(d).count() + 1,
+        None => 1,
+    };
+    name.len() <= MAX_NAME && levels <= MAX_LEVELS
+}
+
+fn kept_flags(uid: u32, flags: &[Cow<'_, str>]) -> Vec<String> {
+    let mut bytes = 0;
+    let fits = |f: &&Cow<'_, str>| {
+        bytes += f.len();
+        bytes <= MAX_FLAG_BYTES
+    };
+    let kept = flags.iter().take(MAX_FLAGS).take_while(fits);
+    let kept: Vec<String> = kept.map(|f| f.replace('\0', "")).collect();
+    if kept.len() < flags.len() {
+        tracing::warn!(
+            uid,
+            total = flags.len(),
+            kept = kept.len(),
+            "drapeaux en trop laissés de côté"
+        );
+    }
+    kept
+}
+
 async fn capability(wire: &mut Wire) -> Result<HashSet<String>, ImapError> {
     let mut capabilities = HashSet::new();
+    wire.limits = Limits::up_to(64 * 1024);
     let done = wire
         .command(&[Arg::Raw("CAPABILITY")], |frame| {
             let text = String::from_utf8_lossy(frame).to_ascii_uppercase();
@@ -477,9 +696,15 @@ fn folder_info(
     attributes: &[NameAttribute<'_>],
     utf8: bool,
 ) -> FolderInfo {
+    // La base ne garde pas l'octet nul. Le retirer après le décodage, qui peut en produire : sinon deux
+    // dossiers distincts ici n'en feraient qu'un là-bas, et l'un ferait sauter les messages de l'autre.
     let decode = |part: &str| {
-        let part = part.replace('\0', "");
-        if utf8 { part } else { utf7::decode(&part) }
+        let part = if utf8 {
+            part.to_owned()
+        } else {
+            utf7::decode(part)
+        };
+        part.replace('\0', "")
     };
     let path: Vec<String> = match delimiter.filter(|d| !d.is_empty()) {
         Some(d) => wire_name.split(d).map(decode).collect(),
@@ -502,6 +727,7 @@ fn folder_info(
     FolderInfo {
         path: FolderPath(path),
         special_use,
+        personal: false,
         wire_name,
     }
 }

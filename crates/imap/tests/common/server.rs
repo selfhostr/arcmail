@@ -46,6 +46,16 @@ pub enum Bad {
     Vanish,
     /// Chaque lecture rend un contenu différent, jamais de la taille annoncée.
     Unstable,
+    /// La bonne taille, mais la fin en octets nuls : un fichier mal relu par le serveur.
+    Zeroed,
+    /// Pareil, à la première lecture seulement.
+    ZeroedOnce,
+    /// Annoncé à cette taille, quelle que soit la sienne.
+    Announced(usize),
+    /// La moitié du message, sans redire sa taille.
+    Half,
+    /// Un morceau, donné pour tel : `BODY[]<0>`.
+    Piece,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -67,6 +77,8 @@ pub enum Act {
     CutBefore,
     /// Exécutée, puis connexion coupée sans réponse.
     CutAfter,
+    /// Pas exécutée : une étoile de temps en temps, jusqu'à ce que le client s'en aille.
+    Drip,
 }
 
 /// Reçoit les dossiers, qu'il peut changer comme le ferait un autre client, et la commande.
@@ -93,6 +105,8 @@ pub struct State {
     pub inject: bool,
     pub noise: Vec<u8>,
     pub no_uid_next: bool,
+    /// UIDNEXT annoncé à la place du vrai.
+    pub uid_next: Option<u32>,
     pub greeting: Option<String>,
     /// Change d'UIDVALIDITY et coupe au n-ième FETCH de corps.
     pub renumber_at: Option<u32>,
@@ -101,6 +115,10 @@ pub struct State {
     /// Retarde les réponses aux FETCH de corps d'un nombre de millisecondes variable, pour que les
     /// lots finissent dans le désordre.
     pub jitter: bool,
+    /// Réponse à NAMESPACE, sans `* NAMESPACE `. Absente : commande inconnue.
+    pub namespaces: Option<String>,
+    /// Nos droits par dossier. Un dossier absent est refusé ; aucun : commande inconnue.
+    pub rights: HashMap<String, String>,
 }
 
 impl State {
@@ -330,6 +348,12 @@ async fn serve(stream: Box<dyn Stream>, state: Arc<Mutex<State>>, greet: bool) {
                 continue;
             }
             Act::CutBefore => return,
+            Act::Drip => {
+                while write(&mut stream, &state, b"*").await {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                return;
+            }
             Act::CutAfter => silent = true,
         }
         match verb.as_str() {
@@ -394,6 +418,36 @@ async fn serve(stream: Box<dyn Stream>, state: Arc<Mutex<State>>, greet: bool) {
                 }
                 out.extend(format!("{tag} OK\r\n").bytes());
             }
+            "NAMESPACE" => out.extend(match &state.lock().unwrap().namespaces {
+                Some(said) => format!("* NAMESPACE {said}\r\n{tag} OK\r\n").into_bytes(),
+                None => format!("{tag} BAD inconnu\r\n").into_bytes(),
+            }),
+            "MYRIGHTS" => {
+                let name = quoted(&rest).first().cloned().unwrap_or_default();
+                let s = state.lock().unwrap();
+                out.extend(match s.rights.get(&name) {
+                    Some(rights) => {
+                        format!("* MYRIGHTS \"{name}\" {rights}\r\n{tag} OK\r\n").into_bytes()
+                    }
+                    None if s.rights.is_empty() => format!("{tag} BAD inconnu\r\n").into_bytes(),
+                    None => format!("{tag} NO refusé\r\n").into_bytes(),
+                });
+            }
+            "STATUS" => {
+                let name = quoted(&rest).first().cloned().unwrap_or_default();
+                let s = state.lock().unwrap();
+                out.extend(match s.folders.iter().find(|f| f.name == name) {
+                    Some(f) => format!(
+                        "* STATUS \"{}\" (MESSAGES {} UIDNEXT {} UIDVALIDITY {})\r\n{tag} OK\r\n",
+                        name.replace('\\', "\\\\").replace('"', "\\\""),
+                        f.messages.len(),
+                        s.uid_next.unwrap_or(f.next),
+                        f.validity,
+                    )
+                    .into_bytes(),
+                    None => format!("{tag} NO inconnu\r\n").into_bytes(),
+                });
+            }
             "EXAMINE" | "SELECT" => {
                 let name = quoted(&rest).first().cloned().unwrap_or_default();
                 let s = state.lock().unwrap();
@@ -403,7 +457,10 @@ async fn serve(stream: Box<dyn Stream>, state: Arc<Mutex<State>>, greet: bool) {
                         let next = if s.no_uid_next {
                             String::new()
                         } else {
-                            format!("* OK [UIDNEXT {}] suivant\r\n", f.next)
+                            format!(
+                                "* OK [UIDNEXT {}] suivant\r\n",
+                                s.uid_next.unwrap_or(f.next)
+                            )
                         };
                         out.extend(
                             format!(
@@ -631,7 +688,10 @@ fn fetch(
         let bad = s.bad.get(&uid).cloned();
         let folder = s.folders.iter_mut().find(|f| f.name == name).unwrap();
         let message = folder.messages[&uid].clone();
-        let size = message.body.len();
+        let size = match bad {
+            Some(Bad::Announced(size)) => size,
+            _ => message.body.len(),
+        };
         if !body {
             let mut items = format!("UID {uid} RFC822.SIZE {size}");
             if rest.contains("INTERNALDATE") {
@@ -656,7 +716,7 @@ fn fetch(
             continue;
         }
         // BODY[] sans PEEK marquerait le message comme lu.
-        if !rest.contains("BODY.PEEK[") || selected.as_ref().is_some_and(|s| s.1) {
+        if !rest.contains("BODY.PEEK[") {
             folder
                 .messages
                 .get_mut(&uid)
@@ -678,8 +738,27 @@ fn fetch(
             out.extend_from_slice(b")\r\n");
         };
         match bad {
-            None => literal(&mut out, size, &date, &message.body),
+            None | Some(Bad::Announced(_)) => literal(&mut out, size, &date, &message.body),
             Some(Bad::Refuse) => refused = true,
+            Some(Bad::Half | Bad::Piece) => {
+                let origin = if bad == Some(Bad::Piece) { "<0>" } else { "" };
+                let data = &message.body[..size / 2];
+                let head = format!(
+                    "* {seq} FETCH (UID {uid} BODY[]{origin} {{{}}}\r\n",
+                    data.len()
+                );
+                out.extend(head.bytes());
+                out.extend_from_slice(data);
+                out.extend_from_slice(b")\r\n");
+            }
+            Some(Bad::Zeroed | Bad::ZeroedOnce) => {
+                if bad == Some(Bad::ZeroedOnce) {
+                    s.bad.remove(&uid);
+                }
+                let mut data = message.body.clone();
+                data[size / 2..].fill(0);
+                literal(&mut out, size, &date, &data);
+            }
             Some(Bad::Empty) => literal(&mut out, size, &date, b""),
             Some(Bad::Nil) => out.extend(format!("{}NIL)\r\n", head(size, &date)).bytes()),
             Some(Bad::WrongSize) => literal(&mut out, size + 3, &date, &message.body),

@@ -98,6 +98,8 @@ export type Target =
   | { kind: 'retry'; tenant: string; archive: number }
   | { kind: 'clock'; tenant: string }
   | { kind: 'backup' }
+  | { kind: 'resume' }
+  | { kind: 'access' }
   | { kind: 'detail'; alert: Alert; title: string }
   | { kind: 'rules'; tenant: Tenant };
 
@@ -125,19 +127,22 @@ const s = {
   confirm: 'Confirmer',
   open: 'Ouvrir',
   again: 'Relancer',
+  resume: 'Décider',
+  review: 'Vérifier',
 };
 
 /** Les titres des lignes, au vocabulaire de l'écran. Un genre inconnu garde le texte du serveur. */
 const titles: Record<string, (count: number) => string> = {
   expiry_held: () => 'Suppression des vieux mails suspendue',
   cleanup_held: () => 'Nettoyage du serveur mail suspendu',
+  mail_server_rewound: () => 'Le serveur mail semble avoir été remis à une sauvegarde',
   cleanup_failed: () => 'Le nettoyage du serveur mail a échoué',
   message_damaged: () => 'Un mail archivé ne se relit plus à l’identique',
+  backup_held: () => 'Sauvegardes arrêtées',
+  access_restored: () => 'Accès revenus avec la restauration',
   message_unparsed: () => 'Un mail est introuvable par la recherche',
   size_mismatch: (n) =>
-    n > 1
-      ? `${n} mails à une taille différente de celle annoncée`
-      : '1 mail à une taille différente de celle annoncée',
+    n > 1 ? `${n} mails peut-être abîmés par le serveur mail` : '1 mail peut-être abîmé par le serveur mail',
 };
 
 const plain = (text: string) => text.replace(/\.$/, '');
@@ -154,6 +159,8 @@ function targetOf(alert: Alert, tenant: string | undefined): Item['action'] {
   if (kind === 'backup_not_configured' || (kind === 'disk_low' && alert.subject === 'backup')) {
     return open('/settings', undefined, s.open);
   }
+  if (kind === 'backup_held') return { text: s.resume, target: { kind: 'resume' } };
+  if (kind === 'access_restored') return { text: s.review, target: { kind: 'access' } };
   if (kind === 'backup_failed' || kind === 'backup_late') {
     return { text: s.again, target: { kind: 'backup' } };
   }

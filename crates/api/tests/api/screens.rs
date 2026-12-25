@@ -193,6 +193,11 @@ async fn imap_settings_are_tried_before_saving_and_tries_are_limited() {
     .await;
     let url = world.url("/imap-test");
     let accounts = world.url("/accounts");
+    let mut account = settings(server.port, "alice", imap::PASSWORD);
+    account["name"] = json!("Enregistré");
+    account["address"] = json!("alice@example.org");
+    let account = world.json("POST", &accounts, "admin", &account).await;
+    assert_eq!(account.status, 201, "{:?}", account.value());
     let before = world.get(&accounts, "admin").await.value();
 
     let good = settings(server.port, "alice", imap::PASSWORD);
@@ -247,7 +252,7 @@ async fn imap_settings_are_tried_before_saving_and_tries_are_limited() {
     assert_eq!(limited.code(), "rate_limited");
     assert!(limited.header("retry-after").parse::<u64>().unwrap() <= 60);
     // L'essai d'un compte enregistré compte avec les autres.
-    let saved = world.url(&format!("/accounts/{}/test", world.account.0));
+    let saved = world.url(&format!("/accounts/{}/test", account.value()["id"]));
     let reply = world.send("POST", &saved, "admin", "", Vec::new()).await;
     assert_eq!(reply.code(), "rate_limited");
 }

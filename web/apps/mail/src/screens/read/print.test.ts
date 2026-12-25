@@ -13,6 +13,12 @@ const header: PrintHeader = {
 };
 
 describe('feuille imprimée', () => {
+  it('ne laisse pas Firefox résoudre les liens du mail', () => {
+    const doc = new DOMParser().parseFromString(printDocument('Titre', header), 'text/html');
+    const meta = doc.querySelector('meta[http-equiv="x-dns-prefetch-control"]');
+    expect(meta?.getAttribute('content')).toBe('off');
+  });
+
   it('le style d’un mail reste dans son corps : les en-têtes ne changent pas', () => {
     const doc = new DOMParser().parseFromString(printDocument('Titre', header), 'text/html');
     fillBody(doc, { css: ['.head{display:none}'], html: '<p>un</p>' });

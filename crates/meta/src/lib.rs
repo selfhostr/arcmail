@@ -32,6 +32,7 @@ mod retention;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod wipe;
 
 pub use accounts::{
     Account, Archive, ArchiveState, Folder, FolderInfo, NewAccount, NewArchive, TlsMode,
@@ -45,15 +46,21 @@ pub use clock::{ClockAdvance, ClockStatus};
 pub use error::{Error, Result};
 pub use expiry::{ExpiryCursor, ExpiryLot, ExpiryPolicy, ExpiryRun, ExpiryStep, ExpirySurvey};
 pub use ingest::{
-    IngestBatch, MessageContent, NewBlob, NewContent, NewFailure, NewMessage, PackUpdate,
+    Compared, IngestBatch, MessageContent, NewBlob, NewContent, NewFailure, NewMessage, PackUpdate,
+    Rewound,
 };
+pub use maintenance::{copy_database, copy_pages};
 pub use outbox::{
     Event, Extraction, ExtractionState, IndexItem, IndexReason, IndexSlice, NewEvent, RequeueStep,
 };
 pub use packs::{Pack, PackBlob, RelocateReport, Relocation};
-pub use query::{Cursor, InstanceView, MessageDetail, MessageSummary, Page, Scope, Stats};
+pub use query::{
+    Cursor, InstanceView, MAX_PAGE_BYTES, MessageDetail, MessageSummary, MessageWeight, Page,
+    Scope, Stats, json_len, listed_addresses, listed_text,
+};
 pub use retention::{DeletionCheck, Hold, HoldTarget, PurgeReport, RetentionPolicy};
 pub use schema::schema_difference;
+pub use wipe::WipePass;
 
 use arcmail_core::TenantId;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, wal::CheckpointMode};
@@ -184,6 +191,9 @@ impl MetaDb {
             "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-65536; \
              PRAGMA journal_size_limit=268435456;",
         )?;
+        // Ce qui est supprimé est remis à zéro dans la même transaction : objets, adresses et noms de
+        // pièces ne restent pas dans les pages libres.
+        conn.query_row("PRAGMA secure_delete=ON", [], |_| Ok(()))?;
         conn.set_prepared_statement_cache_capacity(64);
         let found = schema::version(&conn)?;
         if found > 0 && found < schema::VERSION {

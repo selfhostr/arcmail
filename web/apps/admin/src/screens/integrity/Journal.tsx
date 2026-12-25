@@ -67,11 +67,12 @@ export function Journal({ tenant }: { tenant: string }) {
     getNextPageParam: (page) => page.next ?? undefined,
   });
   const entries = journal.data?.pages.flatMap((p) => p.entries) ?? [];
+  const login = (id: string) => users?.find((u) => u.id === id)?.login ?? id;
   const who = (e: JournalEntry) => {
     if (e.actor_kind === 'system') return t.system;
     if (e.actor_kind === 'operator') return t.operator;
     if (e.actor_kind === 'api_key') return t.token(e.actor_id ?? '');
-    return users?.find((u) => u.id === e.actor_id)?.login ?? e.actor_id ?? '';
+    return login(e.actor_id ?? '');
   };
   return (
     <div className={s.journal}>
@@ -150,7 +151,7 @@ export function Journal({ tenant }: { tenant: string }) {
                   </td>
                   <td>{who(e)}</td>
                   <td>{kinds[e.kind] ?? e.kind}</td>
-                  <td className={s.detail}>{describe(e, names)}</td>
+                  <td className={s.detail}>{describe(e, { ...names, user: login })}</td>
                 </tr>
               ))}
             </tbody>

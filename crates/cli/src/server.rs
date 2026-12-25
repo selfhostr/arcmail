@@ -3,17 +3,21 @@
 use crate::{
     error::{CliError, FAILURE, OK, REFUSED, Result},
     http, output,
+    remote::confirm,
     secret::PasswordSource,
 };
 use arcmail_api::{ApiConfig, SETUP_TOKEN_FILE};
-use arcmail_control::{Access, Control, MasterKeySource, NewUser, Role};
+use arcmail_control::{Access, Control, MasterKey, MasterKeySource, NewUser, Role, Secret};
 use arcmail_engine::{Engine, EngineConfig, EngineError, Severity};
 use clap::{Args, ValueEnum};
+#[cfg(target_os = "linux")]
+use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+use rustix::process::{Resource, Rlimit, setrlimit};
 use serde_json::json;
 use std::{
     fs,
-    io::{IsTerminal, Write},
-    net::IpAddr,
+    io::{BufRead, BufReader, IsTerminal, Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
@@ -102,7 +106,7 @@ fn open(dir: &Path) -> Result<Engine> {
     Ok(Engine::open(dir, key_source(dir), EngineConfig::default())?)
 }
 
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
@@ -132,11 +136,29 @@ pub fn serve(args: ServeArgs) -> Result {
         LogFormat::Text => logs.init(),
         LogFormat::Json => logs.json().init(),
     }
+    // Avant la clé : un vidage mémoire la contiendrait, et les mails avec.
+    forbid_memory_dumps();
     let runtime = tokio::runtime::Runtime::new()?;
     let result = runtime.block_on(run(args));
     // Un travail bloquant encore en vol ne doit pas retenir l'arrêt indéfiniment.
     runtime.shutdown_timeout(Duration::from_secs(5));
     result
+}
+
+/// Un échec n'empêche pas de servir, mais se voit.
+fn forbid_memory_dumps() {
+    let none = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    if let Err(e) = setrlimit(Resource::Core, none) {
+        tracing::warn!(error = %e, "vidage mémoire non interdit (limite « core »)");
+    }
+    // La limite ne retient pas un collecteur branché par un tube (systemd-coredump, apport).
+    #[cfg(target_os = "linux")]
+    if let Err(e) = set_dumpable_behavior(DumpableBehavior::NotDumpable) {
+        tracing::warn!(error = %e, "vidage mémoire non interdit (processus)");
+    }
 }
 
 async fn run(args: ServeArgs) -> Result {
@@ -246,7 +268,7 @@ pub fn init(args: InitArgs, json_output: bool) -> Result {
     };
     let password = args
         .password
-        .read("Mot de passe (10 caractères au moins)", true)?;
+        .read("Mot de passe (12 caractères au moins)", true)?;
     let user = NewUser {
         login: &args.login,
         password: &password,
@@ -297,6 +319,93 @@ pub fn key_export(data: &DataDir, json_output: bool) -> Result {
     Ok(OK)
 }
 
+#[derive(Args, Debug)]
+pub struct RotateArgs {
+    #[command(flatten)]
+    data: DataDir,
+    /// Fichier à créer avec la nouvelle clé. Exigé quand la clé vient d'un secret séparé, qu'Arcmail ne peut
+    /// pas remplacer lui-même.
+    #[arg(long, value_name = "FICHIER", value_parser = absolute)]
+    new_key_file: Option<PathBuf>,
+    /// Ne pas demander confirmation.
+    #[arg(long)]
+    yes: bool,
+}
+
+/// Le moteur est ouvert pour son verrou : un serveur en marche garderait l'ancienne clé en mémoire, et une
+/// sauvegarde en cours serait à moitié sous chacune.
+pub fn key_rotate(args: &RotateArgs, json_output: bool) -> Result {
+    let dir = &args.data.data_dir;
+    existing(dir)?;
+    let source = key_source(dir);
+    let managed = matches!(source, MasterKeySource::ManagedFile(_));
+    match (&args.new_key_file, managed) {
+        (None, false) => {
+            return Err(CliError::usage(
+                "la clé vient d'un secret séparé : --new-key-file <fichier> recevra la nouvelle, à mettre \
+                 ensuite à la place de l'ancienne",
+            ));
+        }
+        (Some(_), true) => {
+            return Err(CliError::usage(
+                "la clé est dans le dossier de données, elle y est remplacée : retirer --new-key-file",
+            ));
+        }
+        _ => {}
+    }
+    let engine = Engine::open(dir, source, EngineConfig::default())?;
+    let access = Access::local_operator();
+    eprintln!(
+        "Changer la clé maître ? L'ancienne clé de secours n'ouvrira plus ce serveur, mais reste nécessaire \
+         pour relire les sauvegardes faites jusqu'ici : la garder jusqu'à leur expiration."
+    );
+    confirm(args.yes, "changer la clé")?;
+    let control = engine.control();
+    let file = args.new_key_file.as_ref();
+    // Montrée dès qu'elle est en service : la suite peut échouer, et l'ancienne n'ouvre déjà plus rien.
+    let show = |key: &Secret| {
+        if json_output {
+            output::json(&json!({ "recovery_key": key.expose(), "new_key_file": file }));
+        } else {
+            println!("{KEY_WARNING}\n\n{}\n", key.expose());
+        }
+    };
+    let left = match file {
+        None => control.rotate_master_key(&access, show)?,
+        Some(path) => {
+            let new = MasterKey::generate()?;
+            // Sur le disque d'abord : perdue après le changement, plus rien ne se relirait.
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| CliError::failure(format!("{} : {e}", path.display())))?;
+            writeln!(file, "{}", new.to_recovery_text().expose())?;
+            file.sync_all()?;
+            let folder = path.parent().unwrap_or(Path::new("/"));
+            fs::File::open(folder)?.sync_all()?;
+            control.rotate_master_key_to(&access, &new, show)?
+        }
+    };
+    for left in left {
+        eprintln!("à voir : {left}");
+    }
+    // Le changement s'inscrit aux journaux ; un client refusé le prendra plus tard.
+    if let Err(e) = engine.deliver_security_events() {
+        eprintln!("changement pas encore journalisé : {e}");
+    }
+    tokio::runtime::Runtime::new()?.block_on(engine.shutdown());
+    if let Some(file) = file {
+        eprintln!(
+            "Mettre {} à la place de l'ancien secret avant de redémarrer.",
+            file.display()
+        );
+    }
+    eprintln!("Lancer une sauvegarde : les précédentes demandent l'ancienne clé.");
+    Ok(OK)
+}
+
 /// En dernier recours, sur la machine du serveur. Le serveur peut tourner : il inscrit le
 /// retrait aux journaux dans la minute.
 pub fn reset_second_factor(data: &DataDir, login: &str, json_output: bool) -> Result {
@@ -329,6 +438,54 @@ impl Report {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => self.add(name, "fail", e),
         }
+    }
+}
+
+/// L'image n'a ni shell ni `cat` : c'est au programme de montrer le jeton.
+pub fn setup_token(data: &DataDir) -> Result {
+    let path = data.data_dir.join(SETUP_TOKEN_FILE);
+    match fs::read_to_string(&path) {
+        Ok(token) => println!("{}", token.trim()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::failure(
+                "aucun jeton : le serveur est déjà installé, ou n'a pas encore démarré",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(OK)
+}
+
+#[derive(Args, Debug)]
+pub struct HealthArgs {
+    #[arg(long, env = "ARCMAIL_PORT", default_value_t = 8484)]
+    port: u16,
+    #[arg(long, env = "ARCMAIL_ADMIN_PORT", default_value_t = 8485)]
+    admin_port: u16,
+}
+
+/// Sous le délai du contrôle de santé de l'image, pour les deux ports.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub fn health(args: &HealthArgs) -> Result {
+    for port in [args.port, args.admin_port] {
+        ready(port).map_err(|e| CliError::failure(format!("port {port} : {e}")))?;
+    }
+    Ok(OK)
+}
+
+fn ready(port: u16) -> std::io::Result<()> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&address, HEALTH_TIMEOUT)?;
+    stream.set_read_timeout(Some(HEALTH_TIMEOUT))?;
+    stream.set_write_timeout(Some(HEALTH_TIMEOUT))?;
+    stream.write_all(b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut status = String::new();
+    BufReader::new(stream.take(64)).read_line(&mut status)?;
+    if status.starts_with("HTTP/1.1 200 ") {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("le serveur n'est pas prêt"))
     }
 }
 

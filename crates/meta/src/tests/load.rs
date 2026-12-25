@@ -304,6 +304,7 @@ impl Load {
             })
             .collect();
         IngestBatch {
+            resumed: false,
             archive,
             folder: folder_path(folder_of(n)),
             now: NOW,
@@ -320,6 +321,7 @@ impl Load {
             skipped: Vec::new(),
             failures: if n.is_multiple_of(97) {
                 vec![NewFailure {
+                    archived: false,
                     origin: imap(1, u32::MAX - u32::try_from(n).unwrap()),
                     reason: "message illisible".into(),
                 }]

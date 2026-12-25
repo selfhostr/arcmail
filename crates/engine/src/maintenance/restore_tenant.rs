@@ -13,22 +13,25 @@ use crate::{
     error::Context,
     events,
     maintenance::{
-        backup::{STAMP, bad, free_name, free_space, sync_tree},
+        backup::{STAMP, misdated},
         catalog::sql,
         check::TenantCheck,
+        destination::{Brief, Briefs, free_name, free_space},
         require_instance,
-        restore::{Snapshot, note_restore, reserve_accounts},
+        restore::{Snapshot, damage_note, note_restore, reserve_accounts},
         rules::{Newer, Rules, carry},
+        verdict::NewerBackup,
     },
     packs::sync_dir,
     tenant::create_dir,
 };
 use arcmail_control::Access;
 use arcmail_core::{TenantId, Timestamp};
+use arcmail_journal::folder::Folder;
 use arcmail_store::TenantKey;
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -42,11 +45,15 @@ pub struct TenantRestoreReport {
     pub snapshot: String,
     pub created_at: Timestamp,
     pub check: TenantCheck,
+    /// La liste entière des messages touchés par un dégât accepté, s'il y en a un.
+    pub touched_list: Option<PathBuf>,
     /// L'ancien dossier, entier, s'il y en avait un. À effacer à la main, une fois sûr.
     pub set_aside: Option<PathBuf>,
     /// Gels et rétention décidés depuis cette copie, donc repris, ou à confirmer si l'ancien dossier
     /// ne se lit plus en entier ; suppressions à refaire ; sauvegardes dont la date contredit l'ordre.
     pub warnings: Vec<String>,
+    /// Sauvegardes plus récentes de ce client que celle qui a été nommée.
+    pub newer: Vec<NewerBackup>,
 }
 
 impl Engine {
@@ -56,12 +63,27 @@ impl Engine {
     ///
     /// `Conflict` si le client s'ouvre, ou si une sauvegarde est en cours. `NotFound` s'il est
     /// supprimé : sa clé est détruite.
+    ///
+    /// Un dégât de la copie la fait refuser : voir [`Engine::restore_tenant_accepting`].
     pub fn restore_tenant(
         &self,
         access: &Access,
         id: TenantId,
         source: &Path,
         snapshot: Option<&str>,
+    ) -> Result<TenantRestoreReport> {
+        self.restore_tenant_accepting(access, id, source, snapshot, false)
+    }
+
+    /// Avec `accept_damage`, tout ce qui est sain revient malgré un pack abîmé dans la sauvegarde. Les
+    /// messages touchés sont dans le rapport, au journal du client et dans ses alertes.
+    pub fn restore_tenant_accepting(
+        &self,
+        access: &Access,
+        id: TenantId,
+        source: &Path,
+        snapshot: Option<&str>,
+        accept_damage: bool,
     ) -> Result<TenantRestoreReport> {
         if !access.can_view_tenant(id) {
             return Err(EngineError::NotFound);
@@ -74,7 +96,7 @@ impl Engine {
         let key = TenantKey::from_bytes(*key.expose());
         self.why_refused(&mut lock(&self.slot(id)), id)?;
 
-        let copy = Snapshot::with_tenant(self.control(), source, snapshot, id)?;
+        let (copy, all) = Snapshot::with_tenant(self.control(), source, snapshot, id)?;
         let tenants = shared.tenants_dir();
         create_dir(&tenants)?;
         let free = free_space(&tenants)?;
@@ -85,7 +107,7 @@ impl Engine {
         }
         let ready = tenants.join(format!("{id}{RESTORING}"));
         remove_dir(&ready)?;
-        let result = self.restore_from(access, id, &key, &copy, &ready);
+        let result = self.restore_from(access, id, &key, (&copy, &all), &ready, accept_damage);
         if !matches!(result, Ok(_) | Err(EngineError::Crashed))
             && let Err(e) = remove_dir(&ready)
         {
@@ -99,26 +121,24 @@ impl Engine {
         access: &Access,
         id: TenantId,
         key: &TenantKey,
-        copy: &Snapshot,
+        (copy, all): (&Snapshot, &Briefs),
         ready: &Path,
+        accept: bool,
     ) -> Result<TenantRestoreReport> {
         let shared = self.shared();
         let faults = &shared.config.faults;
         let entry = copy.tenant(id)?;
-        copy.copy_tenant(entry, ready, &|| shared.maintenance.is_stopping())?;
-        let check = copy.check_restored(entry, key, ready)?;
-        if let Some(problem) = check.problems.first() {
-            return Err(bad(format!(
-                "{} : copie non conforme : {problem}",
-                copy.manifest.snapshot
-            )));
-        }
+        let stopping = || shared.maintenance.is_stopping();
+        let (check, list) = copy.restore_into(entry, key, ready, accept, &stopping)?;
 
         let now = (shared.config.clock)();
         let dir = shared.tenant_dir(id);
         let replaced = shared.tenants_dir().join(REPLACED);
+        create_dir(&replaced)?;
+        let what = "dossier des clients mis de côté";
+        let replaced = Folder::open(&replaced).ctx(what)?;
         let name = free_name(&replaced, &format!("{id}-{}", now.strftime(STAMP)))?;
-        let mut warnings = copy.misdated()?;
+        let mut warnings = misdated(all, &Brief::from(&copy.manifest));
         let from = "ancien dossier".to_owned();
         let old = Newer {
             from,
@@ -140,16 +160,24 @@ impl Engine {
             from: format!("dossier mis de côté {name}"),
             settles: false,
         });
-        let newer = std::iter::once(old)
-            .chain(aside)
-            .chain(copy.newer(id, now.as_second())?);
+        let newer = std::iter::once(old).chain(aside).chain(copy.newer(
+            self.control(),
+            id,
+            now.as_second(),
+        )?);
         let actor = events::actor(access);
         warnings.extend(carry(ready, id, newer, &actor, now.as_second())?);
         reserve_accounts(&self.live_control()?, ready, id)?;
-        let extra = json!({ "set_aside": is_there(&dir)?.then_some(&name), "warnings": warnings });
+        let mut extra =
+            json!({ "set_aside": is_there(&dir)?.then_some(&name), "warnings": warnings });
+        if let (Value::Object(extra), Value::Object(note)) = (&mut extra, damage_note(&check)) {
+            extra.extend(note);
+        }
         let now = now.as_second();
         note_restore(ready, id, &copy.manifest, access, now, extra)?;
-        sync_tree(ready)?;
+        Folder::open(ready)
+            .and_then(|ready| ready.sync_all())
+            .ctx("copie préparée")?;
         faults.hit("restore_tenant.ready")?;
 
         let slot = self.slot(id);
@@ -158,10 +186,9 @@ impl Engine {
         self.why_refused(&mut slot, id)?;
         let mut set_aside = None;
         if is_there(&dir)? {
-            create_dir(&replaced)?;
             let to = replaced.join(name);
             fs::rename(&dir, &to).ctx("mise de côté de l'ancien dossier")?;
-            sync_dir(&replaced)?;
+            replaced.sync().ctx(what)?;
             set_aside = Some(to);
         }
         faults.hit("restore_tenant.set_aside")?;
@@ -183,8 +210,11 @@ impl Engine {
             snapshot,
             created_at: copy.manifest.created_at,
             check,
+            // Mis en place avec le reste du client.
+            touched_list: list.and_then(|l| Some(dir.join(l.strip_prefix(ready).ok()?))),
             set_aside,
             warnings,
+            newer: copy.newer_backups(all, Some(id)),
         })
     }
 

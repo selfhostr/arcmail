@@ -16,8 +16,8 @@ use arcmail_journal::KnownEvent;
 use arcmail_meta::{Cursor, InstanceView, JobState, NewFailure, Scope};
 use arcmail_transfer::{
     CancelFlag, ExportMessage, ExportReport, ImportError, ImportOptions, ImportReport, Problem,
-    Progress, export_eml_tree, export_maildir, export_mbox, import_eml_tree, import_maildir,
-    import_mbox,
+    Progress, ZipLayout, export_eml_tree, export_maildir, export_mbox, export_zip, import_eml_tree,
+    import_maildir, import_mbox,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -84,6 +84,7 @@ impl TenantHandle {
             tenant: Arc::clone(&self.0),
             actor: events::actor(access),
             tally: None,
+            resumed: Arc::default(),
         })
     }
 
@@ -215,6 +216,29 @@ impl TenantHandle {
         target: &Path,
         cancel: &CancelFlag,
     ) -> Result<ExportReport> {
+        self.export_to(access, request, target, false, cancel)
+    }
+
+    /// Comme [`Self::export`], directement dans le ZIP `target`, qui ne doit pas exister et
+    /// n'existe pas après un échec.
+    pub fn export_zip(
+        &self,
+        access: &Access,
+        request: &ExportRequest,
+        target: &Path,
+        cancel: &CancelFlag,
+    ) -> Result<ExportReport> {
+        self.export_to(access, request, target, true, cancel)
+    }
+
+    fn export_to(
+        &self,
+        access: &Access,
+        request: &ExportRequest,
+        target: &Path,
+        zip: bool,
+        cancel: &CancelFlag,
+    ) -> Result<ExportReport> {
         let tenant = &self.0;
         let (archive, index, chosen, job, detail) = {
             let _op = tenant.enter_as(access)?;
@@ -249,11 +273,32 @@ impl TenantHandle {
         tenant.faults().hit("export.started")?;
         let mut items = Exporter::new(self, access, request, index, cancel);
         items.page = chosen;
-        let result = match request.format {
-            TransferFormat::Eml => export_eml_tree(target, &mut items),
-            TransferFormat::Maildir => export_maildir(target, &mut items),
-            TransferFormat::Mbox => export_mbox(target, &mut items),
+        // Un mbox écrit droit dans un ZIP demande les messages d'un dossier à la suite.
+        let grouped = zip
+            && request.format == TransferFormat::Mbox
+            && matches!(
+                request.scope,
+                ExportScope::Archive(_) | ExportScope::Folder(..)
+            );
+        if grouped && let ExportScope::Archive(a) = request.scope {
+            items.folder_by_folder(a)?;
+        }
+        let result = if zip {
+            let layout = match request.format {
+                TransferFormat::Eml => ZipLayout::Eml,
+                TransferFormat::Maildir => ZipLayout::Maildir,
+                TransferFormat::Mbox => ZipLayout::Mbox { grouped },
+            };
+            export_zip(target, layout, &mut items, cancel)
+        } else {
+            match request.format {
+                TransferFormat::Eml => export_eml_tree(target, &mut items),
+                TransferFormat::Maildir => export_maildir(target, &mut items),
+                TransferFormat::Mbox => export_mbox(target, &mut items),
+            }
         };
+        // Effacé si la suite échoue : un ZIP rendu est un ZIP où il ne manque rien sans le dire.
+        let written = (zip && result.is_ok()).then(|| Discard(Some(target)));
         let _op = tenant.enter()?;
         let exported = std::mem::take(&mut items.exported);
         if !exported.is_empty() {
@@ -265,10 +310,16 @@ impl TenantHandle {
             };
             tenant.record(&events::actor(access), &event);
         }
+        // Une liste illisible en route tronque l'export : un arbre le dit dans son manifeste, un
+        // ZIP n'est pas rendu.
+        let broken = items.broken.take().filter(|_| zip);
         let error = match &result {
             Err(e) => Some(e.to_string()),
             Ok(_) if items.stopped.is_some() => items.stopped.as_ref().map(interrupted),
             Ok(_) if items.cancelled => Some("annulé".to_owned()),
+            Ok(_) if broken.is_some() => {
+                broken.as_ref().map(|e| format!("export interrompu : {e}"))
+            }
             Ok(r) if !r.failures.is_empty() => {
                 Some(format!("{} message(s) illisible(s)", r.failures.len()))
             }
@@ -276,7 +327,28 @@ impl TenantHandle {
         };
         tenant.finish_job(job, &detail, error.as_deref())?;
         let report = result?;
-        items.stopped.map_or(Ok(report), Err)
+        match items.stopped.or(broken) {
+            Some(e) => Err(e),
+            None => {
+                if let Some(mut written) = written {
+                    written.0 = None;
+                }
+                Ok(report)
+            }
+        }
+    }
+}
+
+/// Efface le fichier, sauf s'il est repris.
+struct Discard<'a>(Option<&'a Path>);
+
+impl Drop for Discard<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take()
+            && let Err(e) = std::fs::remove_file(path)
+        {
+            tracing::error!(error = %e, "ZIP d'un export en échec non effacé");
+        }
     }
 }
 
@@ -294,8 +366,7 @@ impl Tenant {
         let mut seen = HashSet::new();
         let mut chosen = VecDeque::new();
         for &id in ids.iter().filter(|&&id| seen.insert(id.0)) {
-            let detail = self.meta.message(id)?.ok_or(EngineError::NotFound)?;
-            let mut instances = detail.instances.into_iter();
+            let mut instances = self.meta.instances(id)?.into_iter();
             let first = instances.find(|i| readable.contains_key(&i.archive));
             chosen.push_back((id, first.ok_or(EngineError::NotFound)?));
         }
@@ -331,6 +402,7 @@ impl Tenant {
             .iter()
             .filter(|p| !tally.refused.contains(&p.path))
             .map(|p| NewFailure {
+                archived: false,
                 origin: Origin::Import {
                     reference: p.path.clone(),
                 },
@@ -411,10 +483,18 @@ struct Exporter<'a> {
     rights_read: Instant,
     /// Droits retirés ou illisibles : l'export entier est en échec.
     stopped: Option<EngineError>,
+    /// La suite de la liste n'a pas pu être lue.
+    broken: Option<EngineError>,
 }
 
 enum Next {
     List(Option<Cursor>),
+    /// Une archive, dossier après dossier.
+    Folders {
+        archive: ArchiveId,
+        left: VecDeque<FolderId>,
+        after: Option<Cursor>,
+    },
     Search(Box<SearchRequest>),
     End,
 }
@@ -461,6 +541,7 @@ impl<'a> Exporter<'a> {
             cancelled: false,
             rights_read: Instant::now(),
             stopped: None,
+            broken: None,
         }
     }
 
@@ -484,6 +565,50 @@ impl<'a> Exporter<'a> {
         text
     }
 
+    /// Parcourt l'archive dossier après dossier, et non plus par date. Deux dossiers de même nom
+    /// à l'export (la racine et `INBOX`) restent voisins.
+    fn folder_by_folder(&mut self, archive: ArchiveId) -> Result<()> {
+        let tenant = &self.handle.0;
+        let mut folders = tenant.meta.folders(archive)?;
+        folders.sort_by_cached_key(|f| {
+            if f.info.path.0.is_empty() {
+                vec!["INBOX".to_owned()]
+            } else {
+                f.info.path.0.clone()
+            }
+        });
+        self.next = Next::Folders {
+            archive,
+            left: folders.into_iter().map(|f| f.id).collect(),
+            after: self.first_cursor(),
+        };
+        Ok(())
+    }
+
+    fn first_cursor(&self) -> Option<Cursor> {
+        self.request.to.map(|date| Cursor {
+            date,
+            instance: InstanceId(i64::MAX),
+        })
+    }
+
+    /// Met en attente les présences d'une page de liste. `false` : plus rien à lire ici.
+    fn take_page(&mut self, scope: &Scope, after: Option<Cursor>) -> Result<Option<Cursor>> {
+        let tenant = &self.handle.0;
+        let page = tenant.meta.list_messages(scope, after, EXPORT_PAGE)?;
+        for item in page.items {
+            if self.request.from.is_some_and(|from| item.date < from) {
+                // Ordre décroissant : tout le reste est plus ancien.
+                return Ok(None);
+            }
+            // Sans la fiche, qui peut peser autant que le message.
+            let mut instances = tenant.meta.instances(item.message)?.into_iter();
+            let this = instances.find(|i| i.id == item.instance);
+            self.page.extend(this.map(|i| (item.message, i)));
+        }
+        Ok(page.next)
+    }
+
     /// Charge la page suivante. Une page vide n'est pas forcément la dernière.
     fn load(&mut self) -> Result<()> {
         let tenant = &self.handle.0;
@@ -500,15 +625,12 @@ impl<'a> Exporter<'a> {
                     return Err(EngineError::IndexIncomplete);
                 }
                 for hit in &page.hits {
-                    let Some(detail) = tenant.meta.message(hit.message_id)? else {
-                        continue;
-                    };
-                    let mut instances = detail.instances.into_iter();
+                    let mut instances = tenant.meta.instances(hit.message_id)?.into_iter();
                     let first = instances.find(|i| {
                         let account = readable.get(&i.archive);
                         account.is_some() && search.wants(i, account)
                     });
-                    self.page.extend(first.map(|i| (detail.id, i)));
+                    self.page.extend(first.map(|i| (hit.message_id, i)));
                 }
                 if let Some(cursor) = page.next {
                     search.cursor = Some(cursor);
@@ -522,24 +644,32 @@ impl<'a> Exporter<'a> {
                     ExportScope::Search(_) | ExportScope::Messages(_) => return Ok(()),
                 };
                 tenant.readable_archive(self.access, list.archive())?;
-                let page = tenant.meta.list_messages(&scope, after, EXPORT_PAGE)?;
-                let mut last = page.next.is_none();
-                for item in page.items {
-                    if self.request.from.is_some_and(|from| item.date < from) {
-                        // Ordre décroissant : tout le reste est plus ancien.
-                        last = true;
-                        break;
+                if let Some(next) = self.take_page(&scope, after)? {
+                    self.next = Next::List(Some(next));
+                }
+            }
+            Next::Folders {
+                archive,
+                mut left,
+                after,
+            } => {
+                tenant.readable_archive(self.access, archive)?;
+                let Some(&folder) = left.front() else {
+                    return Ok(());
+                };
+                let next = self.take_page(&Scope::Folder(folder), after)?;
+                let after = match next {
+                    Some(next) => Some(next),
+                    None => {
+                        left.pop_front();
+                        self.first_cursor()
                     }
-                    let Some(detail) = tenant.meta.message(item.message)? else {
-                        continue;
-                    };
-                    let mut instances = detail.instances.into_iter();
-                    let this = instances.find(|i| i.id == item.instance);
-                    self.page.extend(this.map(|i| (item.message, i)));
-                }
-                if !last {
-                    self.next = Next::List(page.next);
-                }
+                };
+                self.next = Next::Folders {
+                    archive,
+                    left,
+                    after,
+                };
             }
         }
         Ok(())
@@ -610,7 +740,9 @@ impl Iterator for Exporter<'_> {
             }
             if let Err(e) = self.load() {
                 // `next` est à la fin : l'export s'arrête, et le manifeste dit pourquoi.
-                return Some(Err(format!("export interrompu : {e}")));
+                let message = format!("export interrompu : {e}");
+                self.broken = Some(e);
+                return Some(Err(message));
             }
         }
         let item = self.page.pop_front()?;

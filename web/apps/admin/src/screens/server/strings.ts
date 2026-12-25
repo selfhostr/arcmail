@@ -42,7 +42,50 @@ export const t = {
   never: 'Aucune sauvegarde réussie',
   setFolder: 'Régler',
   missing: (names: string) => `Sans : ${names}`,
+  copiesDamaged: (n: number) =>
+    many(n, 'copie abîmée sur le disque de sauvegarde', 'copies abîmées sur le disque de sauvegarde'),
+  copiesDamagedLine: 'Le fichier d’origine ne permet pas de les refaire.',
+  snapshotsDamaged: (n: number) =>
+    many(n, 'ancienne sauvegarde abîmée sur le disque', 'anciennes sauvegardes abîmées sur le disque'),
+  snapshotsDamagedLine: (names: string) => `${names} : ne comptez plus dessus, et changez de disque.`,
+  copiesRepaired: (n: number, when: string) =>
+    `${many(n, 'copie abîmée refaite', 'copies abîmées refaites')}, la dernière ${when.toLowerCase()}`,
+  copiesTip: 'Le disque de sauvegarde s’use peut-être',
+  copiesTipLine: 'Un fichier s’y était abîmé. Si cela se répète, changez de disque.',
   backupError: 'Les sauvegardes n’ont pas pu être lues.',
+
+  accessTitle: 'Accès revenus avec la restauration',
+  accessBody: (when: string) =>
+    `Utilisateurs, mots de passe et droits sont ceux du ${when}. Ce qui a été retiré depuis est peut-être revenu.`,
+  accessUsers: 'Peuvent se connecter',
+  accessOpenUsers: 'Gérer',
+  accessInstance: 'Administration de l’instance',
+  accessNowhere: 'Aucun client',
+  accessTokens: 'Jetons à garder',
+  accessUsed: (tenant: string, when: string) => `${tenant}, dernier usage le ${when}`,
+  accessConfirm: 'C’est vérifié',
+  accessNone: 'Les accès ont déjà été vérifiés.',
+  accessError: 'Les accès n’ont pas pu être lus.',
+  accessDone: (revoked: number) =>
+    revoked ? `Accès vérifiés, ${many(revoked, 'jeton révoqué', 'jetons révoqués')}.` : 'Accès vérifiés.',
+
+  heldTitle: 'Sauvegardes arrêtées',
+  held: {
+    emptied: {
+      body: 'Ce dossier a déjà servi et il est vide. Si son disque n’est pas monté, remontez-le : tout reprendra seul.',
+      confirm: 'Repartir de zéro ici',
+    },
+    restored: {
+      body: 'Cette instance vient d’une restauration. L’instance d’origine écrit peut-être encore dans ce dossier : arrêtez-la d’abord.',
+      confirm: 'Elle est arrêtée',
+    },
+    taken: {
+      body: 'Une instance restaurée sauvegarde maintenant dans ce dossier. Choisissez-en un autre, ou arrêtez-la d’abord.',
+      confirm: 'Elle est arrêtée',
+    },
+  },
+  heldNone: 'Les sauvegardes ont déjà repris.',
+  resumed: 'Sauvegarde lancée.',
 
   restoreTitle: 'Restaurer',
   restoreLine: 'La restauration complète se fait sur la machine du serveur.',

@@ -32,6 +32,9 @@ pub enum EngineError {
     SyncAlreadyRunning,
     #[error("identifiants refusés par le serveur : les corriger avant de relancer")]
     SyncBlocked,
+    /// Trop de premières connexions ratées, ou d'essais demandés, chez ce client.
+    #[error("trop d'essais de connexion pour ce client : patienter {retry_after} s")]
+    TooManyTries { retry_after: u64 },
     #[error("un nettoyage ou un aperçu de ce compte est déjà en cours")]
     CleanupRunning,
     /// L'archive est la seule copie de ces messages : leur nombre doit être confirmé.
@@ -53,6 +56,23 @@ pub enum EngineError {
     /// Sauvegarde absente, incomplète, altérée ou qui n'est pas la bonne.
     #[error("sauvegarde : {0}")]
     Backup(String),
+    /// Manifeste ou sceau abîmé : rien ne dit ce que cette sauvegarde contenait.
+    #[error(
+        "sauvegarde {snapshot} inutilisable : {reason}. Accepter un dégât n'y change rien : {}",
+        match other {
+            Some(other) => format!("en nommer une autre, la dernière qui se lise est {other}"),
+            None => "aucune autre ne se lit dans ce dossier".to_owned(),
+        }
+    )]
+    BackupUnusable {
+        snapshot: String,
+        reason: String,
+        /// La plus récente des autres. Elle n'est jamais prise d'office.
+        other: Option<String>,
+    },
+    /// Sauvegarder dans ce dossier demande d'abord [`crate::Engine::resume_backups`].
+    #[error("sauvegarde : {0}")]
+    BackupHeld(crate::BackupHold),
     #[error("{context} : {source}")]
     Io { context: String, source: io::Error },
     #[error("tâche interrompue : {0}")]

@@ -55,6 +55,10 @@ describe('nettoyage de la boîte', () => {
     await user.selectOptions(duration, 'Ne rien garder');
     await press(user, 'Compter');
 
+    // Les dossiers des autres sont nommés, et comptés parmi ce qui reste.
+    expect(await screen.findByText('Dossiers partagés, laissés tels quels', {}, slow)).toBeTruthy();
+    expect(screen.getByText('Public/Factures')).toBeTruthy();
+    expect(screen.getByText(/^Dossiers partagés : 2/)).toBeTruthy();
     await press(user, 'Activer…');
     const confirm = await screen.findByRole('alertdialog', {}, slow);
     const submit = within(confirm).getByRole('button', { name: 'Activer le nettoyage' });

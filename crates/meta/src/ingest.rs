@@ -6,11 +6,12 @@ use crate::{
     clock::archival_time,
     contents::{Stored, ensure_message},
     outbox::{IndexReason, NewEvent, enqueue, push_events},
+    query::listed_text,
     to_json,
 };
 use arcmail_core::{
-    ArchiveId, BlobHash, BlobKind, BlobLocation, Checkpoint, FolderId, FolderPath, FolderState,
-    IngestOutcome, MessageId, MessageInfo, Origin, PackId, Timestamp,
+    AccountId, ArchiveId, BlobHash, BlobKind, BlobLocation, Checkpoint, FolderId, FolderPath,
+    FolderState, IngestOutcome, Likeness, MessageId, MessageInfo, Origin, PackId, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet};
@@ -74,6 +75,9 @@ pub struct NewContent {
 pub struct NewFailure {
     pub origin: Origin,
     pub reason: String,
+    /// Le message est archivé, dans ce même lot ou avant, mais tel qu'il a été reçu il est sans doute
+    /// abîmé. Il n'est relu que de temps en temps.
+    pub archived: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -89,6 +93,9 @@ pub struct IngestBatch {
     /// Laissés de côté exprès : rien n'en est gardé, et leurs échecs antérieurs sont oubliés.
     pub skipped: Vec<Origin>,
     pub checkpoint: Option<Checkpoint>,
+    /// L'appelant part d'un point de reprise déjà lu ici. S'il a été oublié entre-temps
+    /// ([`MetaDb::rewind_folder`]), le sien ne vaut plus rien et n'est pas inscrit.
+    pub resumed: bool,
     /// Inscrits seulement si le lot change quelque chose : un rejeu ne les répète pas.
     pub events: Vec<NewEvent>,
 }
@@ -177,6 +184,7 @@ fn add_instance(
         )?
         .query_row(params![folder.0, import_ref, message.id], |r| r.get(0))?
     };
+    let reused = confirm_reuse(conn, folder, &m.origin, message.id)?;
     if present {
         return Ok(Presence::Unchanged);
     }
@@ -200,13 +208,7 @@ fn add_instance(
                 .execute([id])?;
             return Ok(Presence::Renumbered);
         }
-        let other: bool = conn
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM instances WHERE folder_id = ?1 \
-                 AND uid_validity = ?2 AND uid = ?3)",
-            )?
-            .query_row(params![folder.0, validity, uid], |r| r.get(0))?;
-        if other {
+        if reused {
             // Aucune perte : le second contenu est archivé aussi.
             tracing::warn!(
                 folder = folder.0,
@@ -241,6 +243,31 @@ fn add_instance(
     Ok(Presence::Added)
 }
 
+/// Un autre message que celui-ci, archivé sous le même UID, prouve que le serveur l'a réutilisé : le
+/// prochain soupçon sera écouté.
+/// `message` : son numéro, 0 s'il n'est pas archivé.
+fn confirm_reuse(
+    conn: &Connection,
+    folder: FolderId,
+    origin: &Origin,
+    message: i64,
+) -> Result<bool> {
+    let Origin::Imap { uid_validity, uid } = origin else {
+        return Ok(false);
+    };
+    let other: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM instances WHERE folder_id = ?1 \
+             AND uid_validity = ?2 AND uid = ?3 AND message_id <> ?4)",
+        )?
+        .query_row(params![folder.0, uid_validity, uid, message], |r| r.get(0))?;
+    if other {
+        conn.prepare_cached("DELETE FROM meta WHERE key = ?1")?
+            .execute([suspected(folder.0)])?;
+    }
+    Ok(other)
+}
+
 /// Un échec antérieur sur cet élément est résolu.
 fn forget_failure(conn: &Connection, folder: FolderId, origin: &Origin) -> Result<()> {
     match origin {
@@ -257,10 +284,18 @@ fn forget_failure(conn: &Connection, folder: FolderId, origin: &Origin) -> Resul
 }
 
 /// Rend `true` si le point de reprise a changé.
-fn set_checkpoint(conn: &Connection, folder: FolderId, c: Checkpoint) -> Result<bool> {
+fn set_checkpoint(
+    conn: &Connection,
+    folder: FolderId,
+    c: Checkpoint,
+    resumed: bool,
+) -> Result<bool> {
     let before: (Option<u32>, Option<u32>) = conn
         .prepare_cached("SELECT uid_validity, last_uid FROM folders WHERE id = ?1")?
         .query_row([folder.0], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if resumed && before.0.is_some() && before.1.is_none() {
+        return Ok(false);
+    }
     // Les échecs d'une ancienne numérotation ne sont plus rejouables.
     conn.prepare_cached(
         "UPDATE failures SET permanent = 1 WHERE folder_id = ?1 AND uid_validity <> ?2",
@@ -273,6 +308,47 @@ fn set_checkpoint(conn: &Connection, folder: FolderId, c: Checkpoint) -> Result<
     .execute(params![folder.0, c.uid_validity, c.last_uid])?;
     let advanced = before.1.is_none_or(|last| c.last_uid > last);
     Ok(before.0 != Some(c.uid_validity) || advanced)
+}
+
+/// Dossiers à relire depuis le début. L'UIDVALIDITY reste : seul un dossier du serveur en a une, et les
+/// messages déjà archivés sous elle ne seront pas téléchargés de nouveau.
+pub(crate) fn forget_checkpoints(conn: &Connection, which: &str, id: i64) -> Result<()> {
+    let sql = format!(
+        "UPDATE folders SET last_uid = NULL WHERE last_uid IS NOT NULL AND archive_id IN \
+         (SELECT a.id FROM archives a WHERE a.state IN ('active', 'paused') AND {which})"
+    );
+    conn.execute(&sql, [id])?;
+    Ok(())
+}
+
+/// Un dossier relu sur un simple soupçon, sans qu'aucun UID réutilisé ne s'y trouve, ne l'est pas de nouveau
+/// avant ce délai : un serveur qui décrit mal ses messages le serait sinon à chaque passage.
+const SUSPICION: i64 = 86_400;
+/// Dans `meta`, suivi du numéro du dossier : quand le serveur y a réutilisé des UID.
+const REWOUND: &str = "rewound:";
+
+/// Dans `meta` : quand ce dossier a été relu sur un soupçon que rien n'a confirmé.
+fn suspected(folder: i64) -> String {
+    format!("suspected:{folder}")
+}
+
+/// Un message du serveur, à comparer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Compared {
+    pub uid: u32,
+    pub size: Option<u64>,
+    pub internal_date: Option<Timestamp>,
+    /// Lu comme celui d'un message archivé.
+    pub message_id: Option<String>,
+}
+
+/// Un compte dont le serveur a réutilisé des UID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rewound {
+    pub account: AccountId,
+    pub folders: u64,
+    pub first_at: Timestamp,
+    pub last_at: Timestamp,
 }
 
 /// `select` : requête sur les 8 premiers octets, complétée par la liste.
@@ -338,7 +414,10 @@ impl MetaDb {
                     };
                     enqueue(tx, message.id, reason)?;
                 }
-                forget_failure(tx, folder, &m.origin)?;
+                let doubted = |f: &NewFailure| f.archived && f.origin == m.origin;
+                if !batch.failures.iter().any(doubted) {
+                    forget_failure(tx, folder, &m.origin)?;
+                }
                 let id = MessageId(message.id);
                 out.push(match (presence == Presence::Added, new) {
                     (false, _) => IngestOutcome::AlreadyPresent(id),
@@ -348,17 +427,166 @@ impl MetaDb {
             }
             for origin in &batch.skipped {
                 forget_failure(tx, folder, origin)?;
+                confirm_reuse(tx, folder, origin, 0)?;
             }
             for f in &batch.failures {
                 changed |= record_failure(tx, batch.archive, Some(folder), f, batch.now)?;
             }
             if let Some(c) = batch.checkpoint {
-                changed |= set_checkpoint(tx, folder, c)?;
+                changed |= set_checkpoint(tx, folder, c, batch.resumed)?;
             }
             if changed {
                 push_events(tx, Some(batch.archive.0), &batch.events)?;
             }
             Ok(Some(out))
+        })
+    }
+
+    /// Les plus grands UID archivés d'un dossier sous cette numérotation, du plus grand au plus petit.
+    pub fn archived_uids(
+        &self,
+        archive: ArchiveId,
+        folder: &FolderPath,
+        uid_validity: u32,
+        limit: u32,
+    ) -> Result<Vec<u32>> {
+        let key = path_key(folder)?;
+        self.read(|c| {
+            require_visible(c, archive)?;
+            collect(
+                c,
+                "SELECT DISTINCT i.uid FROM folders f JOIN instances i ON i.folder_id = f.id \
+                 WHERE f.archive_id = ?1 AND f.path = ?2 AND i.uid_validity = ?3 \
+                 AND i.uid IS NOT NULL ORDER BY i.uid DESC LIMIT ?4",
+                params![archive.0, key, uid_validity, limit],
+                |r| Ok(r.get(0)?),
+            )
+        })
+    }
+
+    /// Compare ces messages, triés par UID, à ce qui est archivé sous les mêmes. Un UID peut avoir servi
+    /// à plusieurs : la copie la plus proche compte.
+    pub fn compare(
+        &self,
+        archive: ArchiveId,
+        folder: &FolderPath,
+        uid_validity: u32,
+        messages: &[Compared],
+    ) -> Result<Vec<Likeness>> {
+        let (Some(first), Some(last)) = (messages.first(), messages.last()) else {
+            return Ok(Vec::new());
+        };
+        let key = path_key(folder)?;
+        // L'analyse coupe un identifiant à cette longueur ; une base d'avant peut l'avoir gardé entier.
+        // Comparés tels quels, ces messages feraient relire le dossier pour rien.
+        let short = |id: Option<String>| id.map(listed_text);
+        let held = self.read(|c| {
+            require_visible(c, archive)?;
+            collect(
+                c,
+                "SELECT i.uid, m.raw_size, i.internal_date, m.message_id FROM folders f \
+                 JOIN instances i ON i.folder_id = f.id JOIN messages m ON m.id = i.message_id \
+                 WHERE f.archive_id = ?1 AND f.path = ?2 AND i.uid_validity = ?3 \
+                 AND i.uid BETWEEN ?4 AND ?5",
+                params![archive.0, key, uid_validity, first.uid, last.uid],
+                |r| {
+                    Ok(Compared {
+                        uid: r.get(0)?,
+                        size: Some(r.get(1)?),
+                        internal_date: r.get(2)?,
+                        message_id: short(r.get(3)?),
+                    })
+                },
+            )
+        })?;
+        let mut copies: HashMap<u32, Vec<Compared>> = HashMap::new();
+        for copy in held {
+            copies.entry(copy.uid).or_default().push(copy);
+        }
+        let judge = |m: &Compared| {
+            let id = short(m.message_id.clone());
+            let gap = |c: &Compared| {
+                u8::from(c.size != m.size)
+                    + u8::from(c.internal_date != m.internal_date)
+                    + u8::from(c.message_id != id)
+            };
+            match copies.get(&m.uid).and_then(|all| all.iter().map(gap).min()) {
+                None => Likeness::Unknown,
+                Some(0) => Likeness::Same,
+                Some(1) => Likeness::Alike,
+                Some(_) => Likeness::Other,
+            }
+        };
+        Ok(messages.iter().map(judge).collect())
+    }
+
+    /// Le serveur a réutilisé des UID dans ce dossier : il sera relu depuis le début. Rien d'archivé ne
+    /// change. Rend faux si ce n'est qu'un soupçon (`certain` faux) et que le dossier vient d'être relu.
+    pub fn rewind_folder(
+        &self,
+        archive: ArchiveId,
+        folder: &FolderPath,
+        certain: bool,
+        now: Timestamp,
+        events: &[NewEvent],
+    ) -> Result<bool> {
+        let key = path_key(folder)?;
+        self.write(|tx| {
+            require_visible(tx, archive)?;
+            let id: i64 = tx.query_row(
+                "SELECT id FROM folders WHERE archive_id = ?1 AND path = ?2",
+                params![archive.0, key],
+                |r| r.get(0),
+            )?;
+            let set = |key: &str| {
+                tx.execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    params![key, now.to_string()],
+                )
+            };
+            if !certain {
+                let doubt = suspected(id);
+                let before: Option<Timestamp> = tx
+                    .query_row(
+                        "SELECT CAST(value AS INTEGER) FROM meta WHERE key = ?1",
+                        [&doubt],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let recent = |at: Timestamp| now.saturating_sub(at).saturating_abs() < SUSPICION;
+                if before.is_some_and(recent) {
+                    return Ok(false);
+                }
+                set(&doubt)?;
+            }
+            tx.execute("UPDATE folders SET last_uid = NULL WHERE id = ?1", [id])?;
+            set(&format!("{REWOUND}{id}"))?;
+            push_events(tx, Some(archive.0), events)?;
+            Ok(true)
+        })
+    }
+
+    /// Comptes dont le serveur a réutilisé des UID depuis `since`.
+    pub fn rewound_accounts(&self, since: Timestamp) -> Result<Vec<Rewound>> {
+        self.read(|c| {
+            collect(
+                c,
+                "SELECT a.account_id, COUNT(DISTINCT f.path), MIN(CAST(m.value AS INTEGER)), \
+                 MAX(CAST(m.value AS INTEGER)) FROM meta m \
+                 JOIN folders f ON f.id = CAST(substr(m.key, ?2) AS INTEGER) \
+                 JOIN archives a ON a.id = f.archive_id AND a.state IN ('active', 'paused') \
+                 WHERE m.key LIKE ?3 AND CAST(m.value AS INTEGER) >= ?1 GROUP BY a.account_id",
+                params![since, REWOUND.len() + 1, format!("{REWOUND}%")],
+                |r| {
+                    Ok(Rewound {
+                        account: AccountId(r.get(0)?),
+                        folders: r.get(1)?,
+                        first_at: r.get(2)?,
+                        last_at: r.get(3)?,
+                    })
+                },
+            )
         })
     }
 
@@ -385,12 +613,21 @@ impl MetaDb {
                 params![id, uid_validity],
                 |r| Ok(r.get(0)?),
             )?;
+            // Au hasard : un gros dossier finit par les revoir tous.
+            let given_up = collect(
+                c,
+                "SELECT uid FROM failures WHERE folder_id = ?1 AND uid_validity = ?2 \
+                 AND uid IS NOT NULL AND permanent = 1 ORDER BY RANDOM() LIMIT 100",
+                params![id, uid_validity],
+                |r| Ok(r.get(0)?),
+            )?;
             Ok(FolderState {
                 checkpoint: Some(Checkpoint {
                     uid_validity,
                     last_uid,
                 }),
                 failed_uids,
+                given_up,
             })
         })
     }

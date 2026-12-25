@@ -51,5 +51,7 @@ if std::env::args_os().nth(1).is_some_and(|a| a == arcmail_extract::WORKER_ARG) 
 }
 ```
 
+Le sous-processus se désigne au noyau (`oom_score_adj` 1000) : si la mémoire du conteneur manque, il part avant le serveur.
+
 Le sous-processus n'est pas un bac à sable : il garde les droits de l'utilisateur (fichiers, réseau).
 La crate n'ouvre aucune connexion et n'écrit aucun fichier.

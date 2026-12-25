@@ -1,7 +1,7 @@
 //! Un moteur de test : horloge réglable, mots de passe bon marché, petits packs.
 
 use crate::builder::{Attachment as Joined, MessageBuilder};
-use arcmail_control::{Access, MasterKeySource, NewUser, PasswordParams, Role};
+use arcmail_control::{Access, MasterKeySource, NewUser, PasswordParams, Role, SettingsPatch};
 use arcmail_core::{
     AccountId, ArchiveId, BlobHash, FolderPath, IncomingMessage, IngestOutcome, IngestSink,
     MessageId, Origin, SinkError, TenantId,
@@ -178,6 +178,15 @@ pub fn populate(engine: &Engine, name: &str) -> (TenantId, Access, AccountId, Ar
     (tenant, admin, account, archive)
 }
 
+/// Les serveurs d'essai sont sur cette machine, fermée sans ce réglage.
+pub fn open_networks(engine: &Engine, networks: &[&str]) {
+    let patch = SettingsPatch {
+        imap_allowed_networks: Some(networks.iter().map(|n| n.parse().unwrap()).collect()),
+        ..Default::default()
+    };
+    engine.control().update_settings(&root(), &patch).unwrap();
+}
+
 impl World {
     pub fn new() -> Self {
         Self::with(|_| {})
@@ -192,6 +201,7 @@ impl World {
 
     pub fn at(dir: Arc<TempDir>, clock: Clock, config: EngineConfig) -> Self {
         let engine = open(dir.path(), config).unwrap();
+        open_networks(&engine, &["127.0.0.0/8"]);
         let (tenant, admin, account, archive) = populate(&engine, "client");
         Self {
             engine,

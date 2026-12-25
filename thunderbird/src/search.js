@@ -1,6 +1,6 @@
 // La petite fenêtre : l'adresse du serveur, la connexion, la recherche et son état. Les résultats, eux, sont
 // dans la liste de Thunderbird.
-import { parseAddress, readServer } from "./lib/address.js";
+import { cleartext, parseAddress, readServer } from "./lib/address.js";
 import { pickClient } from "./lib/clients.js";
 import { errorText, t, translate } from "./lib/i18n.js";
 import { presentOrigin } from "./lib/origin.js";
@@ -117,6 +117,8 @@ async function connect() {
   search = new Search(server, show);
   view("search");
   $("host").textContent = choice.address.origin;
+  $("clearShort").hidden = !cleartext(choice.address);
+  $("clearShort").title = t("cleartext");
   const several = me.tenants.length > 1;
   options($("tenant"), me.tenants.map((x) => [x.id, x.name]), several ? t("chooseClient") : "");
   const { client } = await messenger.storage.local.get("client");
@@ -133,6 +135,7 @@ async function open() {
   $("address").value = choice.address?.origin ?? "";
   $("address").disabled = choice.locked;
   $("locked").hidden = !choice.locked;
+  warnCleartext();
   if (!settingUp) {
     if (choice.address && (await allowed())) return connect().catch((e) => fail(e.kind));
     return toSetup();
@@ -146,6 +149,9 @@ async function toSetup() {
   await messenger.runtime.sendMessage("setup");
   window.close();
 }
+
+const warnCleartext = () => ($("cleartext").hidden = !cleartext(parseAddress($("address").value)));
+$("address").addEventListener("input", warnCleartext);
 
 $("setup").addEventListener("submit", (event) => {
   event.preventDefault();

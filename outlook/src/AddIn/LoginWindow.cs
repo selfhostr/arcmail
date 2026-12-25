@@ -38,7 +38,7 @@ namespace Arcmail.Outlook
             _server = server;
             _data = data;
             _log = log;
-            Text = "Arcmail — connexion";
+            Text = server.Cleartext ? "Arcmail — connexion NON CHIFFRÉE (mot de passe en clair)" : "Arcmail — connexion";
             Icon = Branding.Icon(16);
             AutoScaleMode = AutoScaleMode.Dpi;
             StartPosition = FormStartPosition.CenterScreen;

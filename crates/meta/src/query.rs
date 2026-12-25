@@ -2,7 +2,7 @@
 
 use crate::{
     Error, MetaDb, Result,
-    accounts::{collect, require_visible},
+    accounts::{archive_state, collect, require_visible},
     contents::thread_id,
     from_json,
     retention::policy,
@@ -16,6 +16,13 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, str::FromStr};
 
 const MAX_PAGE: u32 = 1000;
+/// Une ligne de liste montre le début : un expéditeur choisit la longueur de tout le reste.
+const MAX_LISTED_ADDRESSES: usize = 20;
+const MAX_LISTED_TEXT: usize = 1000;
+/// Ce qu'une page rend, en octets de JSON, et ce qu'elle lit pour cela : au-delà elle s'arrête, et la
+/// suivante reprend là. Une page ordinaire de mille lignes pèse moins d'un Mo.
+pub const MAX_PAGE_BYTES: usize = 4 << 20;
+const MAX_PAGE_READ: usize = 64 << 20;
 /// Compter une conversation démesurée coûterait plus que la page elle-même.
 pub const MAX_THREAD_COUNT: u32 = 1000;
 
@@ -70,13 +77,15 @@ pub struct MessageSummary {
     /// Date de référence (réception, sinon archivage).
     pub date: Timestamp,
     pub sent_at: Option<Timestamp>,
+    /// Mille octets au plus, comme la clé de conversation.
     pub subject: String,
+    /// Vingt adresses au plus, comme `to`.
     pub from: Vec<Address>,
     pub size: u64,
     pub has_attachments: bool,
     pub flags: Vec<String>,
     pub to: Vec<Address>,
-    /// Vide : aucune conversation.
+    /// Vide : aucune conversation, ou une clé démesurée.
     pub thread_key: String,
     /// Messages distincts de la conversation dans cette archive, plafonné à [`MAX_THREAD_COUNT`].
     pub thread_count: u32,
@@ -137,6 +146,11 @@ macro_rules! list_sql {
 pub(crate) const LIST_ARCHIVE: &str = list_sql!("i.archive_id = ?4");
 pub(crate) const LIST_FOLDER: &str = list_sql!("i.folder_id = ?4");
 pub(crate) const LIST_THREAD: &str = list_sql!("i.archive_id = ?4 AND i.thread_id = ?5");
+/// Une ligne choisie d'avance : les bornes du curseur sont celles de la page.
+pub(crate) const LIST_ONE: &str = list_sql!("i.id = ?4");
+/// Ce qui ordonne les présences d'une archive, lu dans son seul index.
+pub(crate) const LIST_KEYS: &str = "SELECT ref_date, id FROM instances WHERE archive_id = ?4 \
+     AND (ref_date, id) < (?1, ?2) ORDER BY ref_date DESC, id DESC LIMIT ?3";
 
 /// Suit l'index `instances_thread`.
 pub(crate) const THREAD_COUNT: &str = "SELECT COUNT(DISTINCT message_id) FROM \
@@ -169,7 +183,91 @@ fn count_threads(conn: &Connection, rows: Vec<Listed>) -> Result<Vec<MessageSumm
     Ok(out)
 }
 
+/// Le début d'un texte.
+pub fn listed_text(mut text: String) -> String {
+    if text.len() > MAX_LISTED_TEXT {
+        let mut end = MAX_LISTED_TEXT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// Les premières adresses.
+pub fn listed_addresses(mut list: Vec<Address>) -> Vec<Address> {
+    list.truncate(MAX_LISTED_ADDRESSES);
+    list
+}
+
+/// Voir [`MetaDb::message_weight`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageWeight {
+    pub raw_size: u64,
+    pub parts: u64,
+    /// Des parties désignées par `Content-ID`.
+    pub embeds: bool,
+}
+
+/// Octets de `text` une fois en JSON : un octet de contrôle en prend six.
+pub fn json_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' => 2,
+            0..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// Les lignes d'une page, tant qu'elle ne pèse pas trop.
+#[derive(Default)]
+struct PageRows {
+    rows: Vec<Listed>,
+    kept: usize,
+    read: usize,
+    /// Il restait des lignes.
+    cut: bool,
+}
+
+impl PageRows {
+    /// Rend faux quand la page est pleine. La première ligne passe toujours : la page avance.
+    fn push(&mut self, r: &Row<'_>) -> Result<bool> {
+        if self.kept >= MAX_PAGE_BYTES || self.read >= MAX_PAGE_READ {
+            self.cut = true;
+            return Ok(false);
+        }
+        for column in [6, 7, 10, 11, 12] {
+            self.read += r.get_ref(column)?.as_bytes().map_or(0, <[u8]>::len);
+        }
+        let listed = summary_row(r)?;
+        let m = &listed.0;
+        let addresses = m.from.iter().chain(&m.to);
+        let texts = addresses
+            .flat_map(|a| [a.name.as_deref().unwrap_or_default(), &a.address])
+            .chain(m.flags.iter().map(String::as_str))
+            .chain([m.subject.as_str(), &m.thread_key]);
+        self.kept += 400 + texts.map(|t| 30 + json_len(t)).sum::<usize>();
+        self.rows.push(listed);
+        Ok(true)
+    }
+
+    fn fill(&mut self, conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(params)?;
+        while let Some(row) = rows.next()? {
+            if !self.push(row)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn summary_row(r: &Row<'_>) -> Result<Listed> {
+    let thread_key: String = r.get(12)?;
+    let in_thread = thread_key.len() <= MAX_LISTED_TEXT;
     let summary = MessageSummary {
         instance: InstanceId(r.get(0)?),
         message: MessageId(r.get(1)?),
@@ -177,16 +275,17 @@ fn summary_row(r: &Row<'_>) -> Result<Listed> {
         folder: FolderId(r.get(3)?),
         date: r.get(4)?,
         sent_at: r.get(5)?,
-        subject: r.get(6)?,
-        from: from_json(&r.get::<_, String>(7)?)?,
+        subject: listed_text(r.get(6)?),
+        from: listed_addresses(from_json(&r.get::<_, String>(7)?)?),
         size: r.get(8)?,
         has_attachments: r.get(9)?,
         flags: from_json(&r.get::<_, String>(10)?)?,
-        to: from_json(&r.get::<_, String>(11)?)?,
-        thread_key: r.get(12)?,
+        to: listed_addresses(from_json(&r.get::<_, String>(11)?)?),
+        thread_key: if in_thread { thread_key } else { String::new() },
         thread_count: 1,
     };
-    Ok((summary, r.get(13)?))
+    let thread: Option<i64> = r.get(13)?;
+    Ok((summary, thread.filter(|_| in_thread)))
 }
 
 /// Compteurs déjà calculés d'une archive.
@@ -283,7 +382,8 @@ fn stats(conn: &Connection, filter: &str, id: Option<i64>) -> Result<Stats> {
 }
 
 impl MetaDb {
-    /// Au plus `limit` présences (plafonné à 1000), des plus récentes aux plus anciennes.
+    /// Au plus `limit` présences (plafonné à 1000), des plus récentes aux plus anciennes. Une page aux
+    /// lignes démesurées en rend moins, avec le curseur de la suite.
     pub fn list_messages(
         &self,
         scope: &Scope,
@@ -294,11 +394,12 @@ impl MetaDb {
         let (date, id) = after.map_or((i64::MAX, i64::MAX), |c| (c.date, c.instance.0));
         // Une ligne de plus pour savoir s'il y a une suite.
         let fetch = limit + 1;
-        let mut items = self.read(|c| {
-            let rows = match scope {
+        let (mut items, cut) = self.read(|c| {
+            let mut page = PageRows::default();
+            match scope {
                 Scope::Archive(a) => {
                     require_visible(c, *a)?;
-                    collect(c, LIST_ARCHIVE, params![date, id, fetch, a.0], summary_row)
+                    page.fill(c, LIST_ARCHIVE, params![date, id, fetch, a.0])
                 }
                 Scope::Folder(f) => {
                     let archive: Option<i64> = c
@@ -307,7 +408,7 @@ impl MetaDb {
                         })
                         .optional()?;
                     require_visible(c, ArchiveId(archive.ok_or(Error::NotFound("dossier"))?))?;
-                    collect(c, LIST_FOLDER, params![date, id, fetch, f.0], summary_row)
+                    page.fill(c, LIST_FOLDER, params![date, id, fetch, f.0])
                 }
                 Scope::Thread {
                     archive,
@@ -316,22 +417,66 @@ impl MetaDb {
                     require_visible(c, *archive)?;
                     // Un message sans identifiant ni sujet n'appartient à aucune conversation.
                     let Some(thread) = thread_id(c, thread_key)? else {
-                        return Ok(Vec::new());
+                        return Ok((Vec::new(), false));
                     };
-                    collect(
-                        c,
-                        LIST_THREAD,
-                        params![date, id, fetch, archive.0, thread],
-                        summary_row,
-                    )
+                    let params = params![date, id, fetch, archive.0, thread];
+                    page.fill(c, LIST_THREAD, params)
                 }
             }?;
-            count_threads(c, rows)
+            Ok((count_threads(c, page.rows)?, page.cut))
         })?;
-        let more = items.len() > usize::try_from(limit).unwrap_or(usize::MAX);
-        if more {
+        let full = items.len() > usize::try_from(limit).unwrap_or(usize::MAX);
+        if full {
             items.pop();
         }
+        let more = full || cut;
+        let next = items.last().filter(|_| more).map(|m| Cursor {
+            date: m.date,
+            instance: m.instance,
+        });
+        Ok(Page { items, next })
+    }
+
+    /// Comme [`Self::list_messages`], sur plusieurs archives réunies ; celles qui ne sont plus
+    /// visibles sont passées. Chaque archive ne donne que ses clés, et seules les lignes de la
+    /// page sont lues.
+    pub fn list_archives(
+        &self,
+        archives: &[ArchiveId],
+        after: Option<Cursor>,
+        limit: u32,
+    ) -> Result<Page<MessageSummary>> {
+        let limit = limit.clamp(1, MAX_PAGE);
+        let (date, id) = after.map_or((i64::MAX, i64::MAX), |c| (c.date, c.instance.0));
+        let fetch = limit + 1;
+        let page = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut more = false;
+        let mut found_rows = PageRows::default();
+        let items = self.read(|c| {
+            let mut keys: Vec<(Timestamp, i64)> = Vec::new();
+            for archive in archives {
+                match archive_state(c, *archive) {
+                    Ok(state) if state.is_visible() => {}
+                    // Supprimée depuis la liste des archives.
+                    Ok(_) | Err(Error::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+                let params = params![date, id, fetch, archive.0];
+                let found = collect(c, LIST_KEYS, params, |r| Ok((r.get(0)?, r.get(1)?)))?;
+                keys.extend(found);
+                keys.sort_unstable_by(|a, b| b.cmp(a));
+                more |= keys.len() > page;
+                keys.truncate(page);
+            }
+            for (_, instance) in keys {
+                found_rows.fill(c, LIST_ONE, params![date, id, 1, instance])?;
+                if found_rows.cut {
+                    more = true;
+                    break;
+                }
+            }
+            count_threads(c, std::mem::take(&mut found_rows.rows))
+        })?;
         let next = items.last().filter(|_| more).map(|m| Cursor {
             date: m.date,
             instance: m.instance,
@@ -371,6 +516,28 @@ impl MetaDb {
             known.counts = counts.clone();
             Ok(counts)
         })
+    }
+
+    /// Ce que pèse un message, sans lire sa fiche : elle peut peser autant que lui. `None` : inconnu.
+    pub fn message_weight(&self, id: MessageId) -> Result<Option<MessageWeight>> {
+        let sql = "SELECT raw_size, (SELECT COUNT(*) FROM message_parts WHERE message_id = ?1), \
+                   EXISTS (SELECT 1 FROM message_parts WHERE message_id = ?1 \
+                   AND content_id IS NOT NULL) FROM messages WHERE id = ?1";
+        self.read(|c| {
+            let row = c.prepare_cached(sql)?.query_row([id.0], |r| {
+                Ok(MessageWeight {
+                    raw_size: r.get(0)?,
+                    parts: r.get(1)?,
+                    embeds: r.get(2)?,
+                })
+            });
+            Ok(row.optional()?)
+        })
+    }
+
+    /// Présences visibles d'un message, sans le reste de sa fiche.
+    pub fn instances(&self, id: MessageId) -> Result<Vec<InstanceView>> {
+        self.read(|c| instances(c, id))
     }
 
     /// `None` si le message n'existe plus dans aucune archive visible.

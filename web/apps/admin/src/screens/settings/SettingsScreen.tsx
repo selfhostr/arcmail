@@ -218,7 +218,7 @@ function Loaded({ settings: s, m }: { settings: Schemas['Settings']; m: Maintena
               label={t.imap}
               info={t.imapHint}
               value={s.imap_allowed_networks.join(', ')}
-              placeholder={t.all}
+              placeholder={t.publicOnly}
               check={(text) => list(text, isNetwork, t.badNetwork)}
               onSave={(v) => write.settings({ imap_allowed_networks: lines(v) })}
             />

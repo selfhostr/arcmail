@@ -17,6 +17,8 @@ const MARGIN: u64 = 100;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeptReason {
+    /// Dossier public ou partagé, ou dont rien ne dit qu'il est à la personne.
+    Shared,
     /// Plus récent que la durée choisie.
     Recent,
     Flagged,
@@ -34,6 +36,8 @@ pub enum KeptReason {
     Ambiguous,
     Size,
     MessageId,
+    /// Relu en entier sur le serveur, il n'est pas ce qui est archivé, ou ne se relit pas.
+    Content,
     /// Date de réception absente, ou autre que celle archivée.
     Date,
     /// Archivé depuis moins de 24 heures.
@@ -54,6 +58,7 @@ impl KeptReason {
     /// Le nom utilisé en base et dans l'API.
     pub fn code(self) -> &'static str {
         match self {
+            Self::Shared => "shared",
             Self::Recent => "recent",
             Self::Flagged => "flagged",
             Self::Draft => "draft",
@@ -65,6 +70,7 @@ impl KeptReason {
             Self::Ambiguous => "ambiguous",
             Self::Size => "size",
             Self::MessageId => "message_id",
+            Self::Content => "content",
             Self::Date => "date",
             Self::Fresh => "fresh",
             Self::NotBackedUp => "not_backed_up",
@@ -97,6 +103,8 @@ pub(crate) struct Proof {
 /// Un dossier du serveur et tout ce que la base en sait.
 pub(crate) struct Judge<'a> {
     pub path: &'a FolderPath,
+    /// À la personne, d'après le serveur : voir `arcmail_imap::FolderInfo::personal`.
+    pub personal: bool,
     pub special_use: Option<SpecialUse>,
     pub rules: &'a CleanupRules,
     pub view: &'a CleanupView,
@@ -145,6 +153,7 @@ impl<'a> Judge<'a> {
     ) -> Self {
         Self {
             path: &folder.path,
+            personal: folder.personal,
             special_use: folder.special_use,
             rules,
             view,
@@ -155,6 +164,9 @@ impl<'a> Judge<'a> {
     /// Ce qui se sait sans relire de contenu. Rend une des copies archivées, toutes semblables.
     pub fn candidate(&self, m: &ServerMessage) -> Result<&'a ArchivedCopy, KeptReason> {
         use KeptReason as K;
+        if !self.personal {
+            return Err(K::Shared);
+        }
         // Une archive qui exclut ce dossier suffit, même si une autre le garde.
         let archives = &self.view.archives;
         let excluded = |a: &arcmail_meta::Archive| excludes(&a.settings.exclude_folders, self.path);
@@ -222,6 +234,21 @@ impl<'a> Judge<'a> {
 
     /// Le dernier mot, avec ce que le serveur et les disques disent à l'instant.
     pub fn deletable(&self, m: &ServerMessage, proof: Option<&Proof>) -> Result<(), KeptReason> {
+        self.worth_reading(m, proof)?;
+        // Une première lecture abîmée, mais de la bonne taille, ne se verrait nulle part ailleurs.
+        let archived = proof.map(|p| p.archived);
+        if m.content.is_none() || m.content != archived {
+            return Err(KeptReason::Content);
+        }
+        Ok(())
+    }
+
+    /// Tout sauf le contenu sur le serveur, qui coûte un téléchargement.
+    pub fn worth_reading(
+        &self,
+        m: &ServerMessage,
+        proof: Option<&Proof>,
+    ) -> Result<(), KeptReason> {
         let copy = self.candidate(m)?;
         let proof = proof
             .filter(|p| p.instance == copy.instance)
@@ -275,6 +302,7 @@ mod tests {
     /// Un message que rien ne protège, à abîmer d'une seule façon à la fois.
     struct Case {
         path: Vec<&'static str>,
+        personal: bool,
         special_use: Option<SpecialUse>,
         rules: CleanupRules,
         view: CleanupView,
@@ -313,6 +341,7 @@ mod tests {
     fn case() -> Case {
         Case {
             path: vec!["INBOX"],
+            personal: true,
             special_use: Some(SpecialUse::Inbox),
             rules: CleanupRules {
                 keep_days: 40,
@@ -338,6 +367,7 @@ mod tests {
                 internal_date: Some(OLD),
                 flags: vec!["\\Seen".into(), "Perso".into()],
                 message_id: Some(b"<a>".to_vec()),
+                content: Some(BlobHash::of(b"x")),
             },
             proof: Some(Proof {
                 instance: InstanceId(1),
@@ -354,6 +384,7 @@ mod tests {
             let path = FolderPath(self.path.iter().map(|p| (*p).to_owned()).collect());
             let judge = Judge {
                 path: &path,
+                personal: self.personal,
                 special_use: self.special_use,
                 rules: &self.rules,
                 view: &self.view,
@@ -377,6 +408,7 @@ mod tests {
         use KeptReason as K;
         type Spoil = fn(&mut Case);
         let cases: &[(&str, K, Spoil)] = &[
+            ("dossier d'un autre", K::Shared, |c| c.personal = false),
             ("trop récent", K::Recent, |c| {
                 c.message.internal_date = Some(OLD + 1)
             }),
@@ -471,6 +503,10 @@ mod tests {
             ("autre Message-ID", K::MessageId, |c| {
                 c.message.message_id = Some(b"<b>".to_vec())
             }),
+            ("autre contenu sur le serveur", K::Content, |c| {
+                c.message.content = Some(BlobHash::of(b"y"))
+            }),
+            ("contenu non relu", K::Content, |c| c.message.content = None),
             ("aucun Message-ID", K::MessageId, |c| {
                 c.message.message_id = None;
                 c.proof().message_id = None;

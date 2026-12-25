@@ -18,12 +18,12 @@ pub struct PasswordSource {
     pub password_stdin: bool,
 }
 
-fn first_line(mut reader: impl BufRead) -> Result<String> {
+pub fn first_line(mut reader: impl BufRead) -> Result<String> {
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let line = line.trim_end_matches(['\r', '\n']);
     if line.is_empty() {
-        return Err(CliError::usage("mot de passe vide"));
+        return Err(CliError::usage("rien n'a été lu"));
     }
     Ok(line.to_owned())
 }

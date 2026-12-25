@@ -44,11 +44,21 @@ services:
     image: ghcr.io/selfhostr/arcmail:latest   # or codefloe.com/selfhostr/arcmail:latest
     restart: unless-stopped
     stop_grace_period: 60s
+    mem_limit: 4g
+    pids_limit: 2048
     ports:
       - '127.0.0.1:8484:8484'   # reading
       - '127.0.0.1:8485:8485'   # administration
     volumes:
       - arcmail-data:/data
+    # Nothing but the volume and /tmp can be written, and no privilege can be gained.
+    read_only: true
+    tmpfs: ['/tmp:size=256m,mode=1777,noexec,nosuid,nodev']
+    cap_drop: [ALL]
+    # A memory dump would contain the keys.
+    ulimits:
+      core: 0
+    security_opt: ['no-new-privileges:true']
 
 volumes:
   arcmail-data:
@@ -63,7 +73,7 @@ docker compose run --rm arcmail init --login admin@example.com --tenant "My comp
 docker compose up -d
 ```
 
-The first command asks for a password and prints the **recovery key**. Store it away from the server: without
+The first command asks for a password (at least 12 characters) and prints the **recovery key**. Store it away from the server: without
 it, neither the data nor the backups can be read.
 
 4. Open arcmail

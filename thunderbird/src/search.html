@@ -6,8 +6,9 @@
 <main>
   <form id="setup" hidden>
     <label><span data-i18n="serverAddress"></span>
-      <input id="address" type="text" placeholder="http://arcmail:8484" spellcheck="false" autocomplete="off">
+      <input id="address" type="text" placeholder="https://archives.example.ch" spellcheck="false" autocomplete="off">
     </label>
+    <p class="error" data-i18n="cleartext" id="cleartext" role="alert" hidden></p>
     <p class="note" data-i18n="addressLocked" id="locked" hidden></p>
     <button class="primary" data-i18n="signIn"></button>
   </form>
@@ -52,6 +53,7 @@
 </main>
 <footer hidden>
   <span class="grow" id="host"></span>
+  <span class="error" data-i18n="clearShort" id="clearShort" hidden></span>
   <button type="button" class="icon" id="settings" data-i18n-label="serverAddress">
     <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1m0-12.8-2.1 2.1m-8.6 8.6-2.1 2.1"/></svg>
   </button>

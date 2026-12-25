@@ -15,6 +15,7 @@ pub fn config(port: u16, password: &str) -> ImapConfig {
     let mut config = ImapConfig::new("127.0.0.1", "noe", Secret::new(password));
     config.port = port;
     config.security = Security::Plaintext;
+    config.allowed_networks = vec!["127.0.0.0/8".parse().unwrap()];
     config.connections = 1;
     config.io_timeout = Duration::from_secs(5);
     config.retry_delay = Duration::from_millis(1);

@@ -81,8 +81,8 @@ settings! {
     /// Relais dont l'en-tête `X-Forwarded-For` fait foi.
     trusted_proxies: Vec<IpAddr> = Vec::new(),
         |v| v.len() <= 32 && !v.iter().any(IpAddr::is_unspecified);
-    /// Réseaux où un serveur IMAP peut se trouver. Vide : aucune restriction, un serveur interne
-    /// est un cas normal.
+    /// Réseaux où un serveur IMAP peut se trouver. Vide : les adresses publiques seulement. Un réseau
+    /// interne n'est joint, par IMAP ou pour l'horodatage, que s'il est ici.
     imap_allowed_networks: Vec<IpNet> = Vec::new(), |v| v.len() <= 64;
     /// Qui doit avoir la double authentification : `off`, `admins` ou `all`.
     require_two_factor: String = "off".to_string(),

@@ -136,6 +136,7 @@ fn a_view_only_knows_the_same_folder_validity_and_uid() {
     f.db.ingest_batch(&batch(a, "INBOX", NOW, &other)).unwrap();
     let mut failed = batch(a, "INBOX", NOW, &[]);
     failed.failures.push(NewFailure {
+        archived: false,
         origin: imap(7, 4),
         reason: "illisible".into(),
     });
@@ -375,4 +376,54 @@ fn only_the_last_complete_backup_is_kept() {
         assert_eq!(f.db.backup_mark().unwrap(), Some(mark.clone()));
         assert_eq!(f.view(&[1]).backup, Some(mark));
     }
+}
+
+/// Une boîte réglée dans deux comptes : ce que l'un supprimerait manquerait à l'autre.
+#[test]
+fn a_view_knows_every_account_of_the_same_mailbox() {
+    let f = fixture();
+    f.free();
+    let mine = f.archive("a");
+    let mut other = f.db.account(f.account).unwrap().settings;
+    other.name = "la même".into();
+    other.username = other.username.to_uppercase();
+    let twin = f.db.create_account(&other, NOW, &[]).unwrap();
+    let theirs = NewArchive {
+        name: "b".into(),
+        ..NewArchive::default()
+    };
+    let theirs = f.db.create_archive(twin, &theirs, NOW, &[]).unwrap();
+    let put = |archive| {
+        let b = batch(archive, "INBOX", NOW, &[(imap(7, 1), mail("m"))]);
+        f.db.ingest_batch(&b).unwrap();
+    };
+    put(mine);
+    let view = |account| f.db.cleanup_view(account, &inbox(), 7, &[1], NOW).unwrap();
+    let seen = view(f.account);
+    assert_eq!((seen.archives.len(), seen.copies[&1].len()), (2, 1));
+    put(theirs);
+    assert_eq!(view(f.account).copies[&1].len(), 2);
+    assert_eq!(view(twin).copies[&1].len(), 2);
+
+    // Supprimé par l'un, l'autre sait aussi qu'il garde peut-être la dernière copie.
+    f.db.plan_marks(f.account, &inbox(), 7, &[1], NOW, |_| vec![1])
+        .unwrap();
+    f.db.settle_marks(
+        f.account,
+        &inbox(),
+        7,
+        &[(1, Fate::Removed)],
+        None,
+        NOW,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(f.db.only_copies(OnlyCopyScope::Tenant).unwrap(), 1);
+    f.db.mark_archive_deleted(mine, 0, NOW, &[]).unwrap();
+    assert_eq!(f.db.only_copies(OnlyCopyScope::Archive(theirs)).unwrap(), 1);
+
+    // Un autre identifiant est une autre boîte.
+    other.username = "quelqu'un d'autre".into();
+    f.db.update_account(twin, &other, NOW, &[]).unwrap();
+    assert_eq!(view(twin).archives.len(), 1);
 }

@@ -37,6 +37,7 @@ La fixture `tests/fixtures/v1.recipe` doit rester lisible. Tout changement de fo
 
 - Au plus 32 niveaux imbriqués (au-delà, le bloc est une pièce jointe opaque), 100 000 entités (le reste devient `parties-non-analysees.bin`), 3 niveaux de messages joints encodés.
 - Le contenu de winmail.dat (TNEF) et des enveloppes S/MIME ou PGP n'est pas ouvert : listés comme pièces jointes. Les fichiers uuencode écrits dans un corps texte ne sont pas détectés.
+- Adresses : 1000 et 64 Kio par champ ; identifiants : 1000 octets. L'original garde tout.
 - `body_text` : message principal seulement, 1 Mio au plus. Les messages joints sont listés comme pièces.
 - Une frontière non ASCII n'est pas reconnue : le multipart est alors lu comme du texte.
 - `join` et `split` travaillent en mémoire.

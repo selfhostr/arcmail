@@ -247,3 +247,100 @@ fn a_seal_file_removed_while_open_is_not_silently_replaced() {
     ));
     assert_eq!(fs::read(&next).unwrap(), b"intrus");
 }
+
+/// Qui écrit dans le dossier externe y pose un lien : ni la copie du sceau ni la vérification ne le
+/// suivent.
+#[test]
+fn a_link_in_the_export_folder_is_never_followed() {
+    use std::os::unix::fs::symlink;
+    let (outside, victim) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let precious = victim.path().join("control.sqlite");
+    fs::write(&precious, b"intact").unwrap();
+    let clock = TestClock::at("2026-12-01T10:00:00Z");
+    let j = clock
+        .open(dir.path())
+        .unwrap()
+        .with_anchor(ExportDirAnchor::new("export", outside.path()))
+        .unwrap();
+    add(&j, 1);
+    let theirs = outside.path().join(tenant().to_string());
+    fs::create_dir(&theirs).unwrap();
+    symlink(&precious, theirs.join("2026-12-01.json.tmp")).unwrap();
+    clock.set("2026-12-02T10:00:00Z");
+    j.seal_day(day("2026-12-01")).unwrap();
+    assert!(j.pending_anchors().unwrap().is_empty());
+    assert_eq!(fs::read(&precious).unwrap(), b"intact");
+    assert!(
+        arcmail_journal::verify_export(dir.path(), tenant(), outside.path())
+            .unwrap()
+            .is_empty()
+    );
+
+    // Le dossier du client entier : refusé, rien n'est écrit derrière.
+    add(&j, 2);
+    fs::remove_dir_all(&theirs).unwrap();
+    symlink(victim.path(), &theirs).unwrap();
+    clock.set("2026-12-03T10:00:00Z");
+    j.seal_day(day("2026-12-02")).unwrap();
+    assert_eq!(j.pending_anchors().unwrap().len(), 1);
+    assert_eq!(fs::read_dir(victim.path()).unwrap().count(), 1);
+    assert!(arcmail_journal::verify_export(dir.path(), tenant(), outside.path()).is_err());
+}
+
+/// Un jeton effacé, remplacé, ou effacé avec son témoin : `verify` le dit, et rien ne le refait en silence.
+#[test]
+fn a_lost_or_swapped_receipt_is_told_and_never_made_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at("2026-12-01T10:00:00Z");
+    let anchored = || Flaky(Arc::new(AtomicBool::new(true)));
+    let j = clock
+        .open(dir.path())
+        .unwrap()
+        .with_anchor(anchored())
+        .unwrap();
+    add(&j, 1);
+    clock.set("2026-12-02T10:00:00Z");
+    j.seal_day(day("2026-12-01")).unwrap();
+    assert!(kinds(dir.path()).is_empty());
+    let token = dir.path().join("anchors/2026-12-01.flaky.txt");
+    fs::write(&token, b"ko").unwrap();
+    assert_eq!(kinds(dir.path()), [K::AnchorMismatch]);
+    fs::remove_file(&token).unwrap();
+    assert_eq!(kinds(dir.path()), [K::AnchorMismatch]);
+    fs::remove_file(dir.path().join("anchors/2026-12-01.flaky.done")).unwrap();
+    assert!(j.pending_anchors().unwrap().is_empty());
+    drop(j);
+    let j = clock
+        .open(dir.path())
+        .unwrap()
+        .with_anchor(anchored())
+        .unwrap();
+    assert_eq!(j.retry_anchors().unwrap(), 0);
+    assert!(!token.exists());
+    assert_eq!(kinds(dir.path()), [K::AnchorMismatch]);
+}
+
+/// Inscrit par la version 0.1.0, sans le nom du jeton : son absence se voit quand même.
+#[test]
+fn an_older_entry_still_expects_its_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::at("2026-12-01T10:00:00Z");
+    let j = clock.open(dir.path()).unwrap();
+    add(&j, 1);
+    clock.set("2026-12-02T10:00:00Z");
+    j.seal_day(day("2026-12-01")).unwrap();
+    let old = |anchor: &str| arcmail_journal::KnownEvent::Anchored {
+        day: day("2026-12-01"),
+        anchor: anchor.into(),
+        receipts: vec![],
+    };
+    // Une copie dans un dossier externe n'a pas de preuve à garder ici.
+    j.append(Actor::system(), old("export")).unwrap();
+    assert!(kinds(dir.path()).is_empty());
+    let line = fs::read_to_string(dir.path().join("2026-12.jsonl")).unwrap();
+    assert!(!line.contains("receipts"));
+    j.append(Actor::system(), old(arcmail_journal::RFC3161))
+        .unwrap();
+    assert_eq!(kinds(dir.path()), [K::AnchorMismatch]);
+}

@@ -825,6 +825,15 @@ impl Lab {
             .to_owned();
         let login = self.cli_input("admin", &["login", "admin", "--password-stdin"], PASSWORD);
         assert!(login.status.success(), "{}", text(&login));
+        // Les serveurs mail d'essai sont sur cette machine, fermée sans ce réglage.
+        self.cli_ok(&[
+            "settings",
+            "set",
+            "--imap-network",
+            "127.0.0.0/8",
+            "--imap-network",
+            "::1/128",
+        ]);
         (token, tenant)
     }
 

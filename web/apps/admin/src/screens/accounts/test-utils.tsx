@@ -1,6 +1,6 @@
 // L'application d'administration entière sur le faux serveur, à l'adresse voulue.
 import { createQueryClient } from '@arcmail/api';
-import { resetMock, type server as Server, server } from '@arcmail/api/mock/server';
+import { resetMock, type Scenario, type server as Server, server } from '@arcmail/api/mock/server';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
 import { render } from '@testing-library/react';
@@ -24,8 +24,8 @@ export function setupApp(): typeof Server {
   return server;
 }
 
-export function open(path: string, user = 'admin') {
-  resetMock({ user });
+export function open(path: string, user = 'admin', scenario: Scenario = '') {
+  resetMock({ user, scenario });
   window.history.pushState({}, '', path);
   const client = createQueryClient();
   render(

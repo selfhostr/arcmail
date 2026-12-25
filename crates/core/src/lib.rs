@@ -13,8 +13,8 @@ pub use ids::{AccountId, ArchiveId, FolderId, InstanceId, MessageId, PackId, Ten
 pub use message::{Address, MessageInfo, PartInfo, PartKind};
 pub use pack::{BlobKind, BlobLocation};
 pub use sink::{
-    Checkpoint, FolderPath, FolderState, IncomingMessage, IngestOutcome, IngestSink, Origin,
-    SinkError,
+    Checkpoint, Described, FolderPath, FolderState, IncomingMessage, IngestOutcome, IngestSink,
+    Likeness, Origin, SinkError,
 };
 
 /// Secondes Unix, UTC. Négatif avant 1970.

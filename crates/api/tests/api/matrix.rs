@@ -135,6 +135,10 @@ const RIGHTS: &[(&str, &str)] = &[
     ("set_maintenance_settings", "UFFFFA"),
     ("backup_status", "UFFFFA"),
     ("start_backup", "UFFFFA"),
+    ("resume_backup", "UFFFFA"),
+    ("restored_access", "UFFFFA"),
+    // Rien à relire : « introuvable » pour qui en a le droit.
+    ("settle_restored_access", "UFFFFN"),
     ("import_messages", "UNFFAF"),
     ("export_messages", "UNAAAN"),
     // Aucun export en attente : « introuvable » pour qui que ce soit.
@@ -200,6 +204,8 @@ fn body(operation: &str, world: &World, identity: &str) -> Option<Value> {
             json!({ "confirm": world.tenant_name, "confirmation": "absente" })
         }
         "restore_tenant" => json!({}),
+        "settle_restored_access" => json!({ "keep": [] }),
+        "resume_backup" => json!({ "destination": "/ailleurs" }),
         "confirm_rules" => {
             json!({ "confirm": world.tenant_name, "confirmation": "absente" })
         }

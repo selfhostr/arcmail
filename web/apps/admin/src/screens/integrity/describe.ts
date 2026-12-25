@@ -3,7 +3,19 @@ import type { JournalEntry } from '@arcmail/api';
 import { calendarDay } from '../../format.ts';
 import { t } from './strings.ts';
 
-export type Names = { account: (id: number) => string; archive: (id: number) => string };
+export type Names = {
+  account: (id: number) => string;
+  archive: (id: number) => string;
+  /** L'identifiant d'un utilisateur ; celui d'un supprimé n'est plus connu. */
+  user?: (id: string) => string;
+};
+
+const ROLES: Record<string, string> = {
+  admin: 'administrateur',
+  auditor: 'auditeur',
+  user: 'utilisateur',
+  none: 'aucun droit',
+};
 
 export function describe(entry: JournalEntry, names: Names): string {
   const d = (entry.data ?? {}) as Record<string, unknown>;
@@ -13,6 +25,9 @@ export function describe(entry: JournalEntry, names: Names): string {
   const parts: (string | null)[] = [];
   const archive = num('archive');
   const account = num('account');
+  const user = text('user');
+  // L'auteur d'une connexion est déjà dans sa colonne.
+  if (user && entry.kind !== 'connection') parts.push(names.user?.(user) ?? user);
   if (account !== null) parts.push(names.account(account));
   if (archive !== null) parts.push(names.archive(archive));
   switch (entry.kind) {
@@ -31,7 +46,11 @@ export function describe(entry: JournalEntry, names: Names): string {
       parts.push(counted(num('count') ?? 0, d.kind === 'search' ? 'recherche' : 'consultation'));
       break;
     case 'connection':
-      parts.push(d.success === false ? 'refusée' : 'réussie', text('ip'));
+      parts.push(
+        d.success === false ? 'refusée' : 'réussie',
+        text('ip'),
+        d.port === 'admin' ? 'administration' : null,
+      );
       break;
     case 'hold_placed':
       // Ni compte ni archive : le client entier.
@@ -73,8 +92,22 @@ export function describe(entry: JournalEntry, names: Names): string {
       parts.push(sealed && calendarDay(sealed));
       break;
     }
-    case 'rights_changed':
-      parts.push(text('role'));
+    case 'rights_changed': {
+      const role = (key: string) => ROLES[text(key) ?? ''] ?? text(key);
+      const boxes = Array.isArray(d.accounts) ? d.accounts.map((id) => names.account(id as number)) : [];
+      const before = role('role_before');
+      parts.push(
+        before && before !== role('role') ? `${before} → ${role('role')}` : role('role'),
+        boxes.join(', '),
+      );
+      break;
+    }
+    case 'instance_rights_changed':
+      parts.push(d.admin ? 'donnée' : 'retirée');
+      break;
+    case 'token_created':
+    case 'token_revoked':
+      parts.push(text('name'), text('role') ? (ROLES[text('role') ?? ''] ?? text('role')) : null);
       break;
   }
   return parts.filter(Boolean).join(' · ');

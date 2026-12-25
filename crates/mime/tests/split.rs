@@ -3,7 +3,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use arcmail_core::BlobHash;
-use arcmail_mime::{JoinError, MIN_BASE64_PART, MIN_VERBATIM_PART, join, split};
+use arcmail_mime::{
+    JoinError, MIN_BASE64_PART, MIN_VERBATIM_PART, body_from_recipe, inspect, join, split,
+};
 use common::*;
 
 fn single(body: &[u8]) -> Vec<u8> {
@@ -308,4 +310,31 @@ fn a_literal_recipe_restores_anything() {
         let back = arcmail_mime::join(&recipe, |_| Err::<Vec<u8>, _>(())).unwrap();
         assert_eq!(back, raw);
     }
+}
+
+#[test]
+fn a_body_is_read_without_the_attachments() {
+    // Un corps HTML en base64 sort en partie : il faut le relire, mais lui seul.
+    let html = b64(&b"<p>bonjour</p>".repeat(200), 76, "\r\n");
+    let raw = multipart(
+        "b",
+        &[
+            part(
+                "Content-Type: text/html\r\nContent-Transfer-Encoding: base64",
+                &html,
+            ),
+            attachment("a.bin", &noise(5000, 3)),
+        ],
+    );
+    let split = split(&raw);
+    assert_eq!(split.parts.len(), 2);
+    let mut asked = Vec::new();
+    let body = body_from_recipe(&split.recipe, |h| {
+        asked.push(*h);
+        let found = split.parts.iter().find(|(x, _)| x == h);
+        found.map(|(_, d)| d.clone()).ok_or(())
+    })
+    .unwrap();
+    assert_eq!(body, inspect(&raw).body_text);
+    assert_eq!(asked, [split.parts[0].0]);
 }

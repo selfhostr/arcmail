@@ -3,7 +3,7 @@
 use crate::{
     EngineError, Result,
     alerts::{AlertKind, Alerts, lock},
-    cleanup::{CleanupPreview, Rejected},
+    cleanup::{Checked, CleanupPreview, Rejected},
     clock::ClockWatch,
     config::Faults,
     creation,
@@ -14,7 +14,9 @@ use crate::{
     index::IndexSlot,
     maintenance::{self, TenantMaintenance},
     packs::{PackStore, PackStoreOptions, sync_dir},
+    probes::Probes,
     purge::{self, PurgeJobs},
+    sync::FullPass,
     texts::TextStore,
 };
 use arcmail_control::Access;
@@ -84,11 +86,15 @@ pub(crate) struct Tenant {
     pub folders: Mutex<HashMap<(ArchiveId, FolderPath), FolderId>>,
     /// Comptes dont le serveur a refusé les identifiants, et depuis quand.
     pub refused: Mutex<HashMap<AccountId, Timestamp>>,
+    pub probes: Arc<Probes>,
+    pub full_passes: Mutex<HashMap<ArchiveId, FullPass>>,
     /// Dernier aperçu du nettoyage de chaque compte. Perdu à l'arrêt : il est à refaire de toute
     /// façon.
     pub previews: Mutex<HashMap<AccountId, CleanupPreview>>,
     pub expiry: Mutex<Expiry>,
     pub rejected: Mutex<Rejected>,
+    /// Dernière sauvegarde dont les bases valent le manifeste.
+    pub checked_backup: Mutex<Option<Checked>>,
     /// Avancement des imports en cours, par tâche : la base n'est écrite qu'à la fin.
     pub imports: Mutex<HashMap<i64, String>>,
     /// Les boucles de fond tournent déjà.
@@ -151,9 +157,12 @@ impl Tenant {
             ingesting: AtomicUsize::new(0),
             folders: Mutex::default(),
             refused: Mutex::default(),
+            probes: Arc::default(),
+            full_passes: Mutex::default(),
             previews: Mutex::default(),
             expiry: Mutex::default(),
             rejected: Mutex::default(),
+            checked_backup: Mutex::default(),
             imports: Mutex::default(),
             watched: AtomicBool::new(false),
             managing: Mutex::default(),

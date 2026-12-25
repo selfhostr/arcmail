@@ -2,7 +2,7 @@
 
 Il faut Docker avec Compose. Les commandes se lancent dans le dossier du dépôt, où se trouve `compose.yaml`. L'image publiée est `ghcr.io/selfhostr/arcmail:latest` (ou `codefloe.com/selfhostr/arcmail:latest`), pour amd64 ; `docker compose build` la reconstruit depuis le dépôt.
 
-Le conteneur tourne sous l'utilisateur 10001, sans capacités Linux. Les données sont dans le volume `arcmail-data`, monté sur `/data`. Deux ports, ouverts sur `127.0.0.1` seulement : **8484** pour consulter les archives, **8485** pour administrer (et pour la ligne de commande).
+Le conteneur tourne sous l'utilisateur 10001, sans capacités Linux, système de fichiers en lecture seule. L'image n'a ni shell ni outil système : pour regarder dans un volume, monter celui-ci dans un autre conteneur. Les données sont dans le volume `arcmail-data`, monté sur `/data`. Deux ports, ouverts sur `127.0.0.1` seulement : **8484** pour consulter les archives, **8485** pour administrer (et pour la ligne de commande).
 
 ## Première installation
 
@@ -12,12 +12,12 @@ docker compose up -d
 docker compose ps        # « healthy »
 ```
 
-`init` demande le mot de passe (10 caractères au moins), crée l'administrateur et le client, et affiche la clé de secours. Il se lance **avant** `up` : un dossier de données n'est ouvert que par un processus à la fois.
+`init` demande le mot de passe (12 caractères au moins), crée l'administrateur et le client, et affiche la clé de secours. Il se lance **avant** `up` : un dossier de données n'est ouvert que par un processus à la fois.
 
 Sans `init`, le serveur démarré écrit un jeton valable 24 h, à présenter à `POST /api/v1/setup` (port 8485) :
 
 ```sh
-docker compose exec arcmail cat /data/setup-token
+docker compose exec arcmail arcmail setup-token
 ```
 
 Ensuite, la ligne de commande s'emploie dans le conteneur :
@@ -30,7 +30,23 @@ docker compose exec arcmail arcmail sync start 1
 docker compose exec arcmail arcmail status
 ```
 
-La session de `login` est gardée dans le conteneur et disparaît quand il est recréé. Réglages, sauvegarde et journal sont décrits dans [cli.md](cli.md). Pour `import` et `export` sur de gros dossiers ou un Maildir, monter les fichiers dans un conteneur à part, serveur arrêté, lisibles par l'utilisateur 10001.
+**Serveur mail interne.** Sans réglage, seules les adresses publiques sont jointes. Pour un serveur du réseau local, l'administrateur de l'instance ajoute son adresse dans Réglages, « Réseaux autorisés », ou :
+
+```sh
+docker compose exec arcmail arcmail settings set --imap-network 192.168.1.20/32
+```
+
+Une liste remplie ferme le reste, serveurs publics compris : ajouter `--imap-network 0.0.0.0/0 --imap-network ::/0` pour les garder. Même chose pour un service d'horodatage interne ([control.md](control.md#réseaux-autorisés-et-horodatage)).
+
+La session de `login` est gardée en mémoire dans le conteneur (`/tmp`) : elle disparaît à chaque arrêt, redémarrage ou recréation, et il faut se reconnecter. Réglages, sauvegarde et journal sont décrits dans [cli.md](cli.md). Le système de fichiers du conteneur est en lecture seule : `docker compose cp` n'y dépose ni n'en retire rien. Pour `import` et `export` en ligne de commande, monter un dossier dans un conteneur à part, serveur arrêté. Ce qu'on importe doit être lisible par l'utilisateur 10001, le dossier d'export lui appartenir. Sur le dossier de données, `-o` désigne un dossier et non un ZIP.
+
+```sh
+sudo install -d -o 10001 -g 10001 -m 0700 /srv/arcmail-export
+docker compose stop
+docker compose run --rm -v /srv/mail:/import:ro arcmail import 1 /import --data-dir /data --login admin@example.ch
+docker compose run --rm -v /srv/arcmail-export:/out arcmail export 1 -o /out/archive --data-dir /data --login admin@example.ch
+docker compose start
+```
 
 ## Clé de secours
 
@@ -41,6 +57,19 @@ docker compose exec arcmail arcmail key export
 ```
 
 La garder hors du serveur (gestionnaire de mots de passe, papier en lieu sûr), jamais à côté des sauvegardes. La clé peut aussi être fournie par un secret séparé du volume : voir [control.md](control.md#clés).
+
+Changer cette clé, si elle a pu être vue :
+
+```sh
+docker compose stop
+docker compose run --rm arcmail key rotate --data-dir /data --yes
+docker compose run --rm arcmail backup run --data-dir /data --to /backups
+docker compose start
+```
+
+La deuxième commande sauvegarde sous la nouvelle clé ; sans sauvegarde réglée, la sauter.
+
+La nouvelle clé de secours s'affiche : la ranger, et garder l'ancienne tant que des sauvegardes d'avant existent.
 
 ## Sauvegarde
 
@@ -78,19 +107,27 @@ La restauration écrit dans un volume **neuf** : l'ancien n'est pas touché. La 
 ```sh
 docker compose stop
 docker volume create arcmail-data-restaure
-docker run --rm -i -v arcmail-data-restaure:/data -v arcmail-backups:/backups:ro \
-  --entrypoint sh ghcr.io/selfhostr/arcmail:latest -c 'umask 077; cat > /tmp/cle &&
-    arcmail backup restore /backups /data --key-file /tmp/cle --yes &&
-    cp /tmp/cle /data/master.key' < cle-de-secours.txt
+docker run --rm -i --network none --read-only --tmpfs /tmp --cap-drop ALL \
+  --security-opt no-new-privileges:true --ulimit core=0 \
+  -v arcmail-data-restaure:/data -v arcmail-backups:/backups:ro \
+  ghcr.io/selfhostr/arcmail:latest backup restore /backups /data \
+  --key-stdin --install-key --yes < cle-de-secours.txt
 ```
 
-La sortie doit dire `fidèle`. En cas d'erreur, recommencer dans un autre volume. La sauvegarde la plus récente est prise ; `--snapshot <nom>` en choisit une autre. Les noms :
+`--install-key` dépose la clé maître dans le volume restauré. Si elle est gardée hors du volume (`ARCMAIL_MASTER_KEY_FILE`), retirer cette option.
+
+La sortie doit dire `fidèle` : rien ne manque par rapport à la dernière sauvegarde. `INCOMPLÈTE` nomme ce qui manque. En cas d'erreur, recommencer dans un autre volume. La sauvegarde la plus récente est prise ; si elle ne se lit pas, rien n'est restauré avant que `--snapshot <nom>` en choisisse une autre. Les noms :
 
 ```sh
-docker run --rm -v arcmail-backups:/backups:ro ghcr.io/selfhostr/arcmail:latest backup list /backups
+docker run --rm --network none --read-only --cap-drop ALL -v arcmail-backups:/backups:ro \
+  ghcr.io/selfhostr/arcmail:latest backup list /backups
 ```
 
-Puis, dans `compose.yaml`, remplacer `name: arcmail-data` par `name: arcmail-data-restaure` et lancer `docker compose up -d`. Compose signale que le volume n'a pas été créé par lui : c'est attendu. Les messages sont lisibles aussitôt, la recherche se complète en fond. Ne supprimer l'ancien volume qu'après avoir vérifié le nouveau.
+Puis, dans `compose.yaml`, remplacer `name: arcmail-data` par `name: arcmail-data-restaure` et lancer `docker compose up -d`. Compose signale que le volume n'a pas été créé par lui : c'est attendu. Les messages sont lisibles aussitôt, la recherche se complète en fond.
+
+Les utilisateurs, mots de passe et droits sont ceux du jour de la sauvegarde, et les jetons d'API sont suspendus : relire la liste affichée par la restauration, puis « Vérifier » dans l'écran Serveur, avant de rouvrir l'accès aux utilisateurs.
+
+Les sauvegardes attendent aussi une confirmation, pour ne pas écrire dans le dossier d'une instance qui tournerait encore : « Décider » dans l'écran Serveur, ou `docker compose exec arcmail arcmail backup resume`. Si l'ancienne instance est une 0.1.0, l'éteindre avant : elle continuerait d'écrire dans ce dossier. Ne supprimer l'ancien volume qu'après avoir vérifié le nouveau.
 
 Avec un dossier de l'hôte, mettre son chemin à la place de `arcmail-backups`.
 
@@ -99,7 +136,8 @@ Avec un dossier de l'hôte, mettre son chemin à la place de `arcmail-backups`.
 Une base migrée par une version plus récente est refusée par l'ancienne : **sauvegarder avant**, un retour en arrière passe par la restauration.
 
 ```sh
-docker compose exec arcmail arcmail backup run          # puis attendre : backup status
+docker compose stop
+docker compose run --rm arcmail backup run --data-dir /data --to /backups
 docker tag ghcr.io/selfhostr/arcmail:latest arcmail:precedent
 docker compose pull
 docker compose up -d
@@ -119,7 +157,7 @@ L'arrêt laisse 30 secondes aux requêtes en cours, puis ferme le moteur.
 
 ## Relais inverse
 
-Arcmail ne fait pas de TLS : placer un relais devant et ne jamais publier les ports directement. Avec Caddy sur l'hôte, l'administration réservée au réseau du VPN (`100.64.0.0/10` pour Tailscale) :
+Arcmail ne fait pas de TLS : placer un relais devant et ne jamais publier les ports directement. Faire envoyer au relais `Strict-Transport-Security` (Caddy : `header Strict-Transport-Security "max-age=31536000"` ; nginx : `add_header Strict-Transport-Security "max-age=31536000" always;`). Avec Caddy sur l'hôte, l'administration réservée au réseau du VPN (`100.64.0.0/10` pour Tailscale) :
 
 ```
 archives.example.ch {
@@ -170,4 +208,4 @@ Sans Docker, lancer le serveur avec `MALLOC_ARENA_MAX=2` (ligne `Environment=` d
 
 ## Santé et journaux
 
-Le conteneur interroge `/readyz` sur les deux ports : il est « healthy » quand le serveur peut servir. Les alertes (disque, intégrité, sauvegarde en retard) ne le rendent pas malade : les suivre avec `arcmail status`. Contrôle hors ligne, serveur arrêté : `docker compose run --rm arcmail doctor`. Journaux : `docker compose logs arcmail`.
+Le conteneur interroge `/readyz` sur les deux ports : il est « healthy » quand le serveur peut servir. Les alertes (disque, intégrité, sauvegarde en retard) ne le rendent pas malade : les suivre avec `arcmail status` (après `login`). Contrôle hors ligne, serveur arrêté : `docker compose run --rm arcmail doctor`. Journaux : `docker compose logs arcmail`.

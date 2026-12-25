@@ -237,3 +237,52 @@ fn a_pack_erased_while_it_is_checked_is_not_a_damage() {
     assert_eq!(w.alert_kinds(), []);
     w.check();
 }
+
+/// Une base de la version 0.1.0 garde ce qu'elle a supprimé : le premier contrôle l'efface, une fois.
+#[test]
+fn the_first_check_wipes_what_an_older_version_deleted() {
+    let w = World::with(small);
+    let secret = |n: usize| {
+        let raw = String::from_utf8(mail(n, "corps", vec![])).unwrap();
+        raw.replacen("Subject: ", "Subject: OBJETSECRET ", 1)
+            .into_bytes()
+    };
+    let b = w
+        .t()
+        .create_archive(&w.admin, w.account, &named("B"))
+        .unwrap();
+    w.put(&(0..40).map(secret).collect::<Vec<_>>());
+    put(&w.sink(), b, "INBOX", 0, &[mail(900, "reste", vec![])]).unwrap();
+    w.drain();
+    let base = w.tenant_dir().join("meta.sqlite");
+    let copy = w.dir.path().join("avant.sqlite");
+    // Ce qu'aurait laissé l'ancienne version : une copie de page dans la place libre.
+    let raw = rusqlite::Connection::open(&base).unwrap();
+    raw.execute_batch(
+        "PRAGMA secure_delete=OFF; DELETE FROM meta WHERE key = 'wiped_at';
+         INSERT INTO meta VALUES ('reste', 'OBJETSECRET ' || printf('%.200c', 'x'));
+         DELETE FROM meta WHERE key = 'reste';",
+    )
+    .unwrap();
+    w.delete(w.archive);
+    w.drain();
+    let left = || {
+        raw.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        fs::copy(&base, &copy).unwrap();
+        let bytes = fs::read(&copy).unwrap();
+        bytes.windows(11).filter(|w| w == b"OBJETSECRET").count()
+    };
+    assert!(left() > 0, "l'essai n'essaie rien");
+    done(&task(&w, MaintenanceTask::Scrub));
+    assert_eq!(left(), 0);
+    let wiped: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key = 'wiped_at'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wiped, 1);
+    w.check();
+}

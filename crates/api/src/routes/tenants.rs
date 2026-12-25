@@ -122,7 +122,9 @@ pub(crate) struct SettingsView {
     require_two_factor: String,
     /// Adresses des relais dont `X-Forwarded-For` fait foi.
     trusted_proxies: Vec<String>,
-    /// Réseaux (CIDR) où un serveur IMAP peut se trouver. Vide : aucune restriction.
+    /// Réseaux (CIDR) où un serveur IMAP peut se trouver. Vide : les adresses publiques seulement.
+    /// Rempli : ceux-là seulement. Une adresse interne, d'horodatage comprise, doit être dans un réseau
+    /// lui-même interne : `0.0.0.0/0` n'ouvre que les adresses publiques.
     imap_allowed_networks: Vec<String>,
     /// Faux : aucun nettoyage de boîte, chez aucun client.
     mailbox_cleanup: bool,

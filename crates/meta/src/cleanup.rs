@@ -5,6 +5,7 @@
 use crate::{
     Archive, Error, MetaDb, Result,
     accounts::{collect, path_key, require_account, visible_archives},
+    activity::note_doubtful,
     clean,
     clock::deletion_time,
     from_json,
@@ -128,6 +129,12 @@ pub enum OnlyCopyScope {
     Tenant,
 }
 
+/// Les comptes du client qui visent la même boîte que `?1`, lui compris : même serveur, même identifiant. Ce
+/// que l'un supprime disparaît pour l'autre.
+const SAME_MAILBOX: &str = "(SELECT t.id FROM accounts t JOIN accounts s ON s.id = ?1 \
+     WHERE t.id = s.id OR (t.deleted_at IS NULL AND s.host <> '' \
+     AND lower(t.host) = lower(s.host) AND lower(t.username) = lower(s.username)))";
+
 const POLICY: &str = "SELECT account_id, keep_days, keep_flagged, exclude_folders, \
      confirmed_count, confirmed_bytes, confirmed_at, removed_since, held FROM cleanup_policies";
 const RUN: &str = "SELECT id, started_at, finished_at, removed, removed_bytes, remaining, kept, \
@@ -193,7 +200,11 @@ fn view(
     now: Timestamp,
 ) -> Result<CleanupView> {
     require_account(conn, account)?;
-    let mut archives = visible_archives(conn, account)?;
+    let twins = format!("SELECT id FROM accounts WHERE id IN {SAME_MAILBOX}");
+    let mut archives = Vec::new();
+    for twin in collect(conn, &twins, [account.0], |r| Ok(AccountId(r.get(0)?)))? {
+        archives.extend(visible_archives(conn, twin)?);
+    }
     archives.retain(|a| !a.settings.import_only);
     let mut out = CleanupView {
         policy: find_policy(conn, account)?,
@@ -211,12 +222,14 @@ fn view(
     let at = params![account.0, key, uid_validity, first, last];
     let found = collect(
         conn,
-        "SELECT i.uid, i.id, i.archive_id, i.message_id, m.raw_hash, m.raw_size, \
+        &format!(
+            "SELECT i.uid, i.id, i.archive_id, i.message_id, m.raw_hash, m.raw_size, \
          i.internal_date, i.archived_at, i.folder_id FROM archives a \
          JOIN folders f ON f.archive_id = a.id AND f.path = ?2 \
          JOIN instances i ON i.folder_id = f.id AND i.uid_validity = ?3 AND i.uid BETWEEN ?4 AND ?5 \
          JOIN messages m ON m.id = i.message_id \
-         WHERE a.account_id = ?1 AND a.state IN ('active', 'paused') ORDER BY i.id",
+         WHERE a.account_id IN {SAME_MAILBOX} AND a.state IN ('active', 'paused') ORDER BY i.id"
+        ),
         at,
         |r| {
             let copy = ArchivedCopy {
@@ -239,9 +252,11 @@ fn view(
     }
     let failed = collect(
         conn,
-        "SELECT x.uid FROM archives a JOIN folders f ON f.archive_id = a.id AND f.path = ?2 \
+        &format!(
+            "SELECT x.uid FROM archives a JOIN folders f ON f.archive_id = a.id AND f.path = ?2 \
          JOIN failures x ON x.folder_id = f.id AND x.uid_validity = ?3 AND x.uid BETWEEN ?4 AND ?5 \
-         WHERE a.account_id = ?1 AND a.state IN ('active', 'paused')",
+         WHERE a.account_id IN {SAME_MAILBOX} AND a.state IN ('active', 'paused')"
+        ),
         at,
         |r| Ok(r.get(0)?),
     )?;
@@ -494,6 +509,58 @@ impl MetaDb {
         })
     }
 
+    /// Le serveur ne rend plus ces messages comme ils sont archivés : la prochaine synchronisation les
+    /// relit, et l'archive garde les deux versions. Compté parmi ce que quelqu'un doit voir.
+    pub fn refetch(
+        &self,
+        account: AccountId,
+        folder: &FolderPath,
+        uid_validity: u32,
+        uids: &[u32],
+        reason: &str,
+        now: Timestamp,
+    ) -> Result<()> {
+        let key = path_key(folder)?;
+        self.write_urgent(|tx| {
+            let mut told: BTreeMap<i64, u64> = BTreeMap::new();
+            for uid in uids {
+                let held = collect(
+                    tx,
+                    &format!(
+                        "SELECT DISTINCT f.archive_id, f.id FROM archives a \
+                     JOIN folders f ON f.archive_id = a.id AND f.path = ?2 \
+                     JOIN instances i ON i.folder_id = f.id AND i.uid_validity = ?3 AND i.uid = ?4 \
+                     WHERE a.account_id IN {SAME_MAILBOX} AND a.state IN ('active', 'paused')"
+                    ),
+                    params![account.0, key, uid_validity, uid],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+                )?;
+                for (archive, folder) in held {
+                    tx.prepare_cached(
+                        "INSERT INTO failures (archive_id, folder_id, uid_validity, uid, reason, \
+                         attempts, first_at, last_at, permanent) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6, 0) \
+                         ON CONFLICT (folder_id, uid_validity, uid) WHERE uid IS NOT NULL \
+                         DO UPDATE SET attempts = 0, permanent = 0, reason = excluded.reason",
+                    )?
+                    .execute(params![
+                        archive,
+                        folder,
+                        uid_validity,
+                        uid,
+                        clean(reason),
+                        now
+                    ])?;
+                    *told.entry(archive).or_default() += 1;
+                }
+            }
+            for (archive, count) in told {
+                note_doubtful(tx, archive, count, now)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn cleanup_marks(&self, account: AccountId) -> Result<Vec<CleanupMark>> {
         self.read(|c| {
             collect(
@@ -548,10 +615,12 @@ impl MetaDb {
                 }
                 let copies = collect(
                     tx,
-                    "SELECT i.id, m.raw_size FROM archives a \
+                    &format!(
+                        "SELECT i.id, m.raw_size FROM archives a \
                      JOIN folders f ON f.archive_id = a.id AND f.path = ?2 \
                      JOIN instances i ON i.folder_id = f.id AND i.uid_validity = ?3 AND i.uid = ?4 \
-                     JOIN messages m ON m.id = i.message_id WHERE a.account_id = ?1",
+                     JOIN messages m ON m.id = i.message_id WHERE a.account_id IN {SAME_MAILBOX}"
+                    ),
                     params![account.0, key, uid_validity, uid],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u64>(1)?)),
                 )?;

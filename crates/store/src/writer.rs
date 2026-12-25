@@ -168,19 +168,22 @@ impl PackWriter {
 
         let len = reader.file.metadata()?.len();
         let mut scan = reader.scan(len, false);
+        let unreadable = |d: &&Damage| matches!(d.fault, Fault::Io(_));
         let safe_to_cut = match last_known_block {
             Some(offset) => scan.blocks[..scan.prefix_blocks]
                 .binary_search_by_key(&offset, |b| b.offset)
                 .is_ok(),
             None => {
                 let named = scan.index.as_ref().map_or(0, Vec::len);
-                let unreadable = |d: &Damage| matches!(d.fault, Fault::Io(_));
                 scan.blocks.len().max(named) == scan.prefix_blocks
-                    && !scan.damages.iter().any(unreadable)
+                    && !scan.damages.iter().any(|d| unreadable(&d))
             }
         };
         if !safe_to_cut {
-            let fault = scan.damages.first().map_or(Fault::Truncated, |d| d.fault);
+            // Un disque qui refuse de lire compte plus que ce qui manque : le fichier est peut-être bon.
+            let first = scan.damages.iter().find(unreadable);
+            let first = first.or(scan.damages.first());
+            let fault = first.map_or(Fault::Truncated, |d| d.fault);
             return Err(damaged(scan.prefix_end, fault));
         }
         scan.blocks.truncate(scan.prefix_blocks);

@@ -157,6 +157,53 @@ fn a_recipe_of_another_message_is_refused() {
     assert_eq!(w.alert_kinds(), [AlertKind::MessageDamaged]);
 }
 
+/// La mémoire réservée pour lire un message vient de sa taille en base : une base qui le dit plus
+/// petit qu'il n'est ne doit pas le faire reconstruire.
+#[test]
+fn a_message_longer_than_the_database_says_is_refused() {
+    let w = World::new();
+    w.put(&docs(1));
+    let id = ids(&w)[0];
+    let db = rusqlite::Connection::open(w.tenant_dir().join("meta.sqlite")).unwrap();
+    db.execute("UPDATE messages SET raw_size = 100 WHERE id = ?1", [id.0])
+        .unwrap();
+    for result in [
+        w.t().raw_message(&w.admin, id).map(drop),
+        w.t().body_text(&w.admin, id).map(drop),
+        w.t().attachment(&w.admin, id, 0).map(drop),
+    ] {
+        assert!(matches!(result, Err(EngineError::Damaged(_))), "{result:?}");
+    }
+}
+
+/// Le corps d'un mail se lit, et son extrait se trouve, sans ouvrir ses pièces jointes.
+#[test]
+fn the_body_is_read_without_the_attachments() {
+    let w = World::new();
+    w.put(&docs(1));
+    w.drain();
+    let id = ids(&w)[0];
+    let db = rusqlite::Connection::open(w.tenant_dir().join("meta.sqlite")).unwrap();
+    // La pièce ne se lit plus : la moindre lecture échouerait.
+    let moved = db
+        .execute("UPDATE blobs SET entry = entry + 1000 WHERE kind = 2", [])
+        .unwrap();
+    assert_eq!(moved, 1);
+    assert!(w.t().raw_message(&w.admin, id).is_err());
+    assert!(
+        w.t()
+            .body_text(&w.admin, id)
+            .unwrap()
+            .contains("cherchable")
+    );
+    let request = SearchRequest {
+        text: "cherchable".into(),
+        ..Default::default()
+    };
+    let page = w.t().search(&w.admin, &request).unwrap();
+    assert!(page.hits[0].snippet.is_some());
+}
+
 /// Le même pack, scellé par une copie du dossier qui a reçu d'autres messages : clé, identifiant et
 /// format sont bons, seule l'empreinte trahit l'échange.
 #[test]
@@ -695,4 +742,37 @@ fn a_failed_creation_can_be_finished_later() {
     // Un nom refusé ne laisse rien derrière lui.
     assert!(w.engine.create_tenant(&root(), "").is_err());
     assert!(!w.dir.path().join("creating.json").exists());
+}
+
+/// Coupure pendant le tout premier lot d'un pack : le second bloc a atteint le disque, pas le premier. La
+/// base n'en cite rien : ce pack est écarté, sans alerte, et le lot se rejoue.
+#[test]
+fn a_new_pack_whose_first_block_never_reached_the_disk_is_set_aside() {
+    let crash = Faults::new(|point| match point {
+        "ingest.before_commit" => Fault::Crash,
+        _ => Fault::None,
+    });
+    let w = World::with(|c| c.compression.block_size = 4 << 10);
+    // Un bloc par pièce.
+    let doc = |n| file("d.bin", "application/octet-stream", noise(n, 9000));
+    let raw = mail(1, "perdu", (0..5).map(doc).collect());
+    let w = w.reopen_with(|c| {
+        c.compression.block_size = 4 << 10;
+        c.faults = crash;
+    });
+    assert!(put(&w.sink(), w.archive, "INBOX", 0, std::slice::from_ref(&raw)).is_err());
+    let packs = w.tenant_dir().join("packs");
+    let pack = packs.join(&pack_files(&w.tenant_dir())[0]);
+    let w = w.reopen_with(|c| {
+        c.compression.block_size = 4 << 10;
+        let mut bytes = fs::read(&pack).unwrap();
+        assert!(bytes.len() > 20_000);
+        bytes[128..4096].fill(0);
+        fs::write(&pack, bytes).unwrap();
+    });
+    w.put(&[raw]);
+    w.drain();
+    assert_eq!(w.alert_kinds(), []);
+    assert!(!pack.exists());
+    w.check();
 }

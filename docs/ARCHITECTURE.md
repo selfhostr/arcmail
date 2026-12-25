@@ -104,5 +104,6 @@ La limite fixée avant l'essai était 25 % de perte. L'origine de la perte n'a p
 ## Limites connues
 
 - Bases SQLite et index lisibles sur le disque : voir [Chiffrement sur le disque](#chiffrement-sur-le-disque).
+- **Les empreintes en base sont sans clé** (BLAKE3 du contenu). Qui lit `meta.sqlite`, sur le serveur ou dans une sauvegarde, ne lit pas les mails, mais peut confirmer qu'un fichier qu'il possède déjà est archivé, dans quels messages, et deviner une petite pièce en essayant toutes les possibilités. Une empreinte à clé demanderait de réécrire toutes les bases et tous les packs, et il lui resterait les objets, les adresses et les noms de fichiers. Même remède : chiffrer le disque du serveur et le support des sauvegardes.
 - Perdre la clé maître = perdre toutes les archives.
 - À valider avec un spécialiste : rétention face au droit à l'effacement (nLPD), valeur de preuve de l'ancrage, durée applicable par type de pièce.

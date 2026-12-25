@@ -20,7 +20,7 @@ body:
     attributes:
       label: Version
       description: "`docker compose exec arcmail arcmail --version`, or the add-in version."
-      placeholder: 0.1.0
+      placeholder: 0.1.1
     validations:
       required: true
   - type: input

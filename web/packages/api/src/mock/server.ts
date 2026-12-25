@@ -1,6 +1,9 @@
 // Le même faux serveur pour les essais vitest.
 import { setupServer } from 'msw/node';
 import { adminHandlers } from './admin.ts';
+
+export { mockDamagedBackup, mockUnusableBackup } from './admin.ts';
+
 import { complianceHandlers } from './compliance.ts';
 import { extendData, handlers } from './handlers.ts';
 import { listHandlers } from './liste.ts';
@@ -12,6 +15,7 @@ export { HttpResponse, http } from 'msw';
 export { DAMAGED_PACK, mockRulesUnconfirmed } from './compliance.ts';
 export { PASSWORD } from './data.ts';
 export { expiryOf } from './expiry.ts';
+export type { Scenario } from './handlers.ts';
 export { mockData, mockState, resetMock, setScenario } from './handlers.ts';
 export { setVolume } from './liste.ts';
 export { setConsultationPort } from './port.ts';

@@ -14,8 +14,8 @@ use crate::{
 use arcmail_core::{ArchiveId, BlobHash, BlobKind, BlobLocation, PackId, TenantId, Timestamp};
 use arcmail_meta::{MetaDb, NewBlob, Pack, PackBlob, PackUpdate, Relocation};
 use arcmail_store::{
-    BlockCache, BlockIndex, Compression, PackParams, PackPool, PackReader, PackWriter, StoreError,
-    TenantKey, pack_file_name,
+    BlockCache, BlockIndex, Compression, Fault, PackParams, PackPool, PackReader, PackWriter,
+    StoreError, TenantKey, pack_file_name,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -363,6 +363,14 @@ impl PackStore {
                 return self.record_sealed(meta, pack.id, BlobHash(hash), size);
             }
             Err(e @ (StoreError::Locked | StoreError::Io(_))) => return Err(e.into()),
+            // Coupure pendant le tout premier lot : un bloc a atteint le disque, pas celui d'avant. Ce lot
+            // n'a jamais été validé, rien n'en est archivé, et il sera rejoué.
+            Err(StoreError::Damaged { fault, .. })
+                if last.is_none() && !matches!(fault, Fault::Io(_)) =>
+            {
+                tracing::warn!(pack = %pack.id, ?fault, "pack d'un lot jamais validé, écarté");
+                return self.condemn(meta, pack.id);
+            }
             Err(e) => {
                 let detail = format!("reprise refusée : {e}");
                 self.report_damaged(pack.id, &detail);

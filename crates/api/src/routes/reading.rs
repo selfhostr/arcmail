@@ -7,12 +7,11 @@ use crate::{
     error::{ApiError, ErrorBody},
     extract::{ApiPath, ApiQuery, Auth},
     files,
-    state::AppState,
+    state::{AppState, Reading, json_response},
 };
 use arcmail_core::{AccountId, MessageId, PartKind, TenantId};
 use arcmail_render::{Options, Theme};
 use axum::{
-    Json,
     body::Body,
     extract::State,
     http::{HeaderName, HeaderValue, header},
@@ -86,23 +85,30 @@ async fn render_message(
         invert: query.invert == Some(1),
     };
     let ((blocked, light_only, truncated), page) = app
-        .load(auth.access, tenant, move |t, access| {
-            let raw = t.raw_for_display(access, message)?;
-            let found = arcmail_mime::contents(
-                &raw,
-                |_, content_id| content_id.is_some(),
-                MAX_CID_BYTES,
-                MAX_CID_IMAGES,
-            );
-            drop(raw);
-            let images = found
-                .parts
-                .into_iter()
-                .filter_map(|(info, data)| Some((info.content_id?, data)));
-            let page = arcmail_render::render(&found.html, &found.plain, images.collect(), options);
-            let facts = (page.blocked_images, page.light_only, page.truncated);
-            Ok((facts, page.html.into_bytes()))
-        })
+        .load(
+            auth.access,
+            tenant,
+            message,
+            Reading::Page,
+            move |t, access| {
+                let raw = t.raw_for_display(access, message)?;
+                let found = arcmail_mime::contents(
+                    &raw,
+                    |_, content_id| content_id.is_some(),
+                    MAX_CID_BYTES,
+                    MAX_CID_IMAGES,
+                );
+                drop(raw);
+                let images = found
+                    .parts
+                    .into_iter()
+                    .filter_map(|(info, data)| Some((info.content_id?, data)));
+                let page =
+                    arcmail_render::render(&found.html, &found.plain, images.collect(), options);
+                let facts = (page.blocked_images, page.light_only, page.truncated);
+                Ok((facts, page.html.into_bytes()))
+            },
+        )
         .await?;
     let mut response = Body::from(page).into_response();
     let headers = response.headers_mut();
@@ -159,18 +165,24 @@ async fn get_headers(
     ApiPath((tenant, message)): ApiPath<(TenantId, MessageId)>,
 ) -> Result<Response, ApiError> {
     let ((), json) = app
-        .load(auth.access, tenant, move |t, access| {
-            let raw = t.raw_for_display(access, message)?;
-            let (found, truncated) = arcmail_mime::headers(&raw);
-            let headers = found
-                .into_iter()
-                .map(|(name, value)| MessageHeader { name, value })
-                .collect();
-            let body = MessageHeaders { headers, truncated };
-            Ok(((), serde_json::to_vec(&body).map_err(ApiError::internal)?))
-        })
+        .load(
+            auth.access,
+            tenant,
+            message,
+            Reading::Bytes,
+            move |t, access| {
+                let raw = t.raw_for_display(access, message)?;
+                let (found, truncated) = arcmail_mime::headers(&raw);
+                let headers = found
+                    .into_iter()
+                    .map(|(name, value)| MessageHeader { name, value })
+                    .collect();
+                let body = MessageHeaders { headers, truncated };
+                Ok(((), serde_json::to_vec(&body).map_err(ApiError::internal)?))
+            },
+        )
         .await?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], json).into_response())
+    Ok(json_response(json))
 }
 
 /// Noms de fichiers d'un ZIP : sans chemin, et distincts même là où la casse ne compte pas.
@@ -287,7 +299,7 @@ async fn list_all_messages(
     auth: Auth,
     ApiPath(tenant): ApiPath<TenantId>,
     ApiQuery(query): ApiQuery<ListAllQuery>,
-) -> Result<Json<MessagePage>, ApiError> {
+) -> Result<Response, ApiError> {
     let cursor = query
         .cursor
         .map(|c| c.parse::<arcmail_engine::Cursor>())
@@ -295,12 +307,12 @@ async fn list_all_messages(
         .map_err(|_| ApiError::invalid("curseur refusé"))?;
     let limit = dto::limit(query.limit, 50, 1000);
     let account = query.account.map(AccountId);
-    app.tenant(auth.access, tenant, move |t, access| {
+    app.page(auth.access, tenant, move |t, access| {
         let page = t.list_all(access, account, cursor, limit)?;
-        Ok(Json(MessagePage {
+        Ok(MessagePage {
             next: page.next.map(|c| c.to_string()),
             items: page.items.into_iter().map(Into::into).collect(),
-        }))
+        })
     })
     .await
 }

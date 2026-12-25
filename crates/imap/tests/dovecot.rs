@@ -157,6 +157,7 @@ fn config(user: &str) -> ImapConfig {
     let mut config = ImapConfig::new("localhost", user, Secret::new("test"));
     config.port = 21993;
     config.security = Security::Tls;
+    config.allowed_networks = vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()];
     config.tls.extra_ca_pem = Some(std::fs::read(format!("{LAB}/cert.pem")).expect("lab.sh up ?"));
     config.retry_delay = Duration::from_millis(500);
     config.max_retry_delay = Duration::from_secs(5);

@@ -41,6 +41,8 @@ export const t = {
   folders: 'Dossiers',
   between: (oldest: string, newest: string) => `Du ${oldest} au ${newest}`,
   skipped: 'Dossiers refusés par le serveur',
+  shared: 'Dossiers partagés, laissés tels quels',
+  sharedInfo: 'Publics, partagés, ou sans preuve qu’ils sont à cette personne. Archivés, jamais nettoyés.',
   later: 'Dont en attente',
   laterInfo: 'Supprimés une fois archivés depuis 24 heures et présents dans une sauvegarde.',
   kept: 'Gardés',
@@ -70,6 +72,8 @@ export const t = {
   } as Record<string, string>,
   failures: {
     auth: 'Identifiants refusés par le serveur mail.',
+    address:
+      'Adresse non autorisée. L’administrateur de l’instance l’ajoute dans Réglages, « Réseaux autorisés ».',
     connection: 'Serveur mail injoignable.',
     no_uid_plus: 'Ce serveur ne sait pas supprimer des mails précis (UIDPLUS).',
     refused: 'Le serveur mail refuse la suppression dans un dossier.',
@@ -83,6 +87,7 @@ export const t = {
     internal: 'Erreur interne, voir les journaux du serveur.',
   } as Record<string, string>,
   reasons: {
+    shared: 'Dossiers partagés',
     recent: 'Trop récents',
     flagged: 'Marqués d’un drapeau',
     draft: 'Brouillons',
@@ -94,6 +99,7 @@ export const t = {
     ambiguous: 'Archivés deux fois au même endroit',
     size: 'Taille différente de l’archive',
     message_id: 'Message-ID absent ou différent',
+    content: 'Contenu différent de l’archive, ou pas relu',
     date: 'Date absente ou différente',
     fresh: 'Archivés depuis moins de 24 heures',
     not_backed_up: 'Pas encore sauvegardés',

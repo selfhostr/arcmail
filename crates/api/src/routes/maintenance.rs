@@ -6,7 +6,7 @@ use crate::{
     error::{ApiError, ErrorBody},
     extract::{ApiJson, ApiPath, Auth},
     files,
-    routes::tenant_recovery::{BackupView, missing_from_backup},
+    routes::tenant_recovery::{BackupView, ResumeInput, held, missing_from_backup},
     state::AppState,
 };
 use arcmail_core::TenantId;
@@ -28,6 +28,7 @@ pub(super) fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(replace_journal))
         .routes(routes!(get_maintenance_settings, set_maintenance_settings))
         .routes(routes!(backup_status, start_backup))
+        .routes(routes!(resume_backup))
 }
 
 /// Le texte court affiché avec une alerte. Le détail technique reste à côté.
@@ -52,19 +53,23 @@ pub(crate) fn alert_message(kind: AlertKind, count: u64) -> String {
         K::MaintenanceLate => "Contrôle des archives en retard.",
         K::AnchorPending => "Sceau du journal sans preuve externe.",
         K::BackupFailed => "La sauvegarde a échoué.",
+        K::BackupSilent => "Le dossier de sauvegarde ne répond plus.",
+        K::BackupHeld => "Sauvegardes arrêtées : dossier à confirmer.",
         K::ClockUnconfirmed => "Heure du serveur à vérifier : corriger ou confirmer.",
         K::RulesUnconfirmed => "Règles de suppression à confirmer après une restauration.",
         K::BackupLate => "Sauvegarde en retard.",
         K::BackupNotConfigured => "Aucune sauvegarde automatique réglée.",
         K::CredentialsRefused => "Mot de passe refusé par le serveur mail.",
+        K::MailServerRewound => "Le serveur mail semble avoir été remis à une sauvegarde.",
         K::CleanupHeld => "Nettoyage de la boîte suspendu : à confirmer de nouveau.",
         K::ExpiryHeld => {
             "Suppression des vieux mails de l'archive suspendue : à confirmer de nouveau."
         }
         K::CleanupFailed => "Le nettoyage de la boîte a échoué.",
+        K::AccessRestored => "Accès à vérifier après une restauration.",
         K::DiskLow => "Peu de place libre sur le disque.",
         K::SizeMismatch => {
-            return format!("Taille annoncée fausse : {count} messages à vérifier");
+            return format!("Peut-être abîmés par le serveur mail : {count} messages à vérifier");
         }
     };
     text.to_owned()
@@ -442,10 +447,36 @@ async fn backup_status(
     let view = app.clone();
     app.run(move |engine| {
         let status = engine.backup_status(&auth.access)?;
+        let copies = engine.backup_copies(&auth.access)?;
         Ok(Json(BackupView {
             task: TaskView::new(&view, status),
-            missing: missing_from_backup(engine, &auth.access)?,
+            missing: missing_from_backup(engine, &auth.access, &copies.missing)?,
+            copies: (&copies).into(),
+            held: held(engine, &auth.access, copies.held)?,
         }))
+    })
+    .await
+}
+
+/// L'administrateur dit de sauvegarder dans le dossier réglé alors qu'il est vide, ou qu'une autre copie de
+/// l'instance s'en servait (`held` de `GET /backup`). Aucune sauvegarde n'est lancée.
+#[utoipa::path(post, path = "/backup/resume", tag = "maintenance", request_body = ResumeInput,
+    responses((status = 204), (status = "default", body = ErrorBody)))]
+async fn resume_backup(
+    State(app): State<AppState>,
+    auth: Auth,
+    ApiJson(body): ApiJson<ResumeInput>,
+) -> Result<StatusCode, ApiError> {
+    app.run(move |engine| {
+        let settings = engine.maintenance_settings(&auth.access)?;
+        // Le dossier montré, pas un autre réglé entre-temps ; et jamais un chemin de plus.
+        let destination = settings.backup.destination;
+        let shown = destination.filter(|d| d.to_str() == Some(body.destination.as_str()));
+        let Some(destination) = shown else {
+            return Err(ApiError::invalid("ce n'est pas le dossier réglé"));
+        };
+        engine.resume_backups(&auth.access, &destination)?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
@@ -494,7 +525,7 @@ mod tests {
     fn a_size_mismatch_says_how_many() {
         assert_eq!(
             alert_message(AlertKind::SizeMismatch, 4),
-            "Taille annoncée fausse : 4 messages à vérifier"
+            "Peut-être abîmés par le serveur mail : 4 messages à vérifier"
         );
     }
 }

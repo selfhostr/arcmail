@@ -1,6 +1,8 @@
 use super::*;
-use crate::{ArchiveState, Cursor, Failure, FolderInfo, MessageContent, NewFailure, Scope};
-use arcmail_core::Checkpoint;
+use crate::{
+    ArchiveState, Compared, Cursor, Failure, FolderInfo, MessageContent, NewFailure, Scope,
+};
+use arcmail_core::{Checkpoint, Likeness};
 
 #[test]
 fn accounts_and_archives() {
@@ -55,6 +57,7 @@ fn deduplicates_and_replay_changes_nothing() {
         &[(imap(1, 1), m.clone()), (imap(1, 2), m.clone())],
     );
     first.failures = vec![NewFailure {
+        archived: false,
         origin: imap(1, 3),
         reason: "illisible".into(),
     }];
@@ -249,6 +252,7 @@ fn nul_characters_are_removed() {
     content.info.subject = "a\0b".into();
     b.messages[0].flags = vec!["x\0".into()];
     b.failures = vec![NewFailure {
+        archived: false,
         origin: imap(1, 2),
         reason: "r\0".into(),
     }];
@@ -268,6 +272,7 @@ fn failures_are_bounded_then_permanent() {
     let attempt = |now, validity| {
         let mut b = batch(a, "INBOX", now, &[]);
         b.failures = vec![NewFailure {
+            archived: false,
             origin: imap(validity, 4),
             reason: "trop gros".into(),
         }];
@@ -312,6 +317,7 @@ fn unreadable_import_files_have_no_folder() {
         reference: reference.into(),
     };
     let failure = |reference: &str, reason: &str| NewFailure {
+        archived: false,
         origin: import(reference),
         reason: reason.into(),
     };
@@ -607,4 +613,147 @@ fn a_deletion_goes_before_running_batches() {
     f.purge_all(10);
     f.clean();
     assert_eq!(f.db.client_stats().unwrap(), Default::default());
+}
+
+#[test]
+fn a_forgotten_checkpoint_is_not_put_back_by_a_batch_on_its_way() {
+    let f = fixture();
+    let a = f.archive("a");
+    let inbox = FolderPath(vec!["INBOX".into()]);
+    let point = |last_uid| Checkpoint {
+        uid_validity: 7,
+        last_uid,
+    };
+    let send = |uid: u32, resumed: bool| {
+        let mut b = batch(a, "INBOX", NOW, &[(imap(7, uid), mail(&format!("m{uid}")))]);
+        (b.checkpoint, b.resumed) = (Some(point(uid)), resumed);
+        f.db.ingest_batch(&b).unwrap();
+    };
+    let state = || f.db.folder_state(a, &inbox).unwrap().checkpoint;
+    send(5, false);
+    assert_eq!(state(), Some(point(5)));
+    assert!(f.db.rewind_folder(a, &inbox, true, NOW, &[]).unwrap());
+    // Une synchronisation d'avant finit d'écrire : ses messages sont gardés, pas son point de reprise.
+    send(6, true);
+    assert_eq!(state(), None);
+    assert_eq!(f.db.archived_uids(a, &inbox, 7, 9).unwrap(), [6, 5]);
+    assert_eq!(f.db.archived_uids(a, &inbox, 7, 1).unwrap(), [6]);
+    // Le dossier reste un dossier du serveur, pas celui d'un import.
+    assert_eq!(f.db.folders(a).unwrap()[0].checkpoint, Some(point(0)));
+    // La suivante repart du début.
+    send(1, false);
+    assert_eq!(state(), Some(point(1)));
+
+    // Changer de boîte oublie aussi, changer de nom non.
+    let mut settings = f.db.account(f.account).unwrap().settings;
+    settings.name = "autre".into();
+    f.db.update_account(f.account, &settings, NOW, &[]).unwrap();
+    assert_eq!(state(), Some(point(1)));
+    settings.username = "autre".into();
+    f.db.update_account(f.account, &settings, NOW, &[]).unwrap();
+    assert_eq!(state(), None);
+}
+
+#[test]
+fn a_suspicion_that_nothing_confirms_waits_a_day() {
+    const DAY: Timestamp = 86_400;
+    let f = fixture();
+    let a = f.archive("a");
+    let inbox = FolderPath(vec!["INBOX".into()]);
+    let put = |validity, uid, body: &str| {
+        let b = batch(a, "INBOX", NOW, &[(imap(validity, uid), mail(body))]);
+        f.db.ingest_batch(&b).unwrap();
+    };
+    let ask = |certain, now| f.db.rewind_folder(a, &inbox, certain, now, &[]).unwrap();
+    put(7, 1, "un");
+    put(6, 5, "déplacé");
+    assert!(ask(false, NOW));
+    assert!(!ask(false, NOW + DAY - 1));
+    // Le serveur l'avoue : rien à attendre, et l'attente court toujours.
+    assert!(ask(true, NOW + 1));
+    assert!(!ask(false, NOW + 2));
+    assert!(ask(false, NOW + DAY));
+    // Un autre message sous le même UID : c'était vrai, le prochain soupçon n'attend pas. Même quand c'est
+    // une copie déjà connue, qui change seulement de numéro, ou qui y est déjà.
+    for (uid, body) in [(1, "autre"), (1, "déplacé"), (1, "un")] {
+        assert!(!ask(false, NOW + DAY + 1), "{body}");
+        put(7, uid, body);
+        assert!(ask(false, NOW + DAY), "{body}");
+    }
+    let told = f.db.rewound_accounts(NOW).unwrap();
+    assert_eq!((told.len(), told[0].account), (1, f.account));
+    assert_eq!((told[0].folders, told[0].last_at), (1, NOW + DAY));
+    assert_eq!(f.db.rewound_accounts(NOW + 2 * DAY).unwrap(), []);
+}
+
+/// Archivé avant que l'analyse ne coupe les identifiants, un message est toujours reconnu.
+#[test]
+fn a_long_identifier_kept_whole_is_still_the_same() {
+    let f = fixture();
+    let a = f.archive("a");
+    let long = format!("{}é{}", "i".repeat(999), "j".repeat(5000));
+    let mut lot = batch(a, "INBOX", NOW, &[(imap(7, 1), mail("un"))]);
+    let crate::MessageContent::New(content) = &mut lot.messages[0].content else {
+        panic!("message neuf");
+    };
+    content.info.message_id = Some(long.clone());
+    f.db.ingest_batch(&lot).unwrap();
+    let kept = &f
+        .db
+        .list_messages(&Scope::Archive(a), None, 1)
+        .unwrap()
+        .items[0];
+    let judge = |id: &str| {
+        let one = Compared {
+            uid: 1,
+            size: Some(kept.size),
+            internal_date: Some(kept.date),
+            message_id: Some(id.to_owned()),
+        };
+        f.db.compare(a, &FolderPath(vec!["INBOX".into()]), 7, &[one])
+            .unwrap()[0]
+    };
+    // Coupé entre deux caractères, comme le fait `arcmail-mime`.
+    assert_eq!(judge(&"i".repeat(999)), Likeness::Same);
+    assert_eq!(judge(&long), Likeness::Same);
+    assert_eq!(judge(&"i".repeat(998)), Likeness::Alike);
+}
+
+#[test]
+fn a_message_is_compared_to_every_copy_under_its_uid() {
+    let f = fixture();
+    let a = f.archive("a");
+    let inbox = FolderPath(vec!["INBOX".into()]);
+    let mut late = mail("deux, plus long");
+    late.internal = Some(date(2025, 1, 1));
+    let both = [(imap(7, 1), mail("un")), (imap(7, 1), late)];
+    f.db.ingest_batch(&batch(a, "INBOX", NOW, &both)).unwrap();
+    let scope = Scope::Archive(a);
+    let page = f.db.list_messages(&scope, None, 10).unwrap();
+    for m in &page.items {
+        let id = f.db.message(m.message).unwrap().unwrap().info.message_id;
+        let same = Compared {
+            uid: 1,
+            size: Some(m.size),
+            internal_date: Some(m.date),
+            message_id: id,
+        };
+        let judge = |c: Compared| f.db.compare(a, &inbox, 7, &[c]).unwrap()[0];
+        assert_eq!(judge(same.clone()), Likeness::Same);
+        let size = Some(9999);
+        assert_eq!(
+            judge(Compared {
+                size,
+                ..same.clone()
+            }),
+            Likeness::Alike
+        );
+        let other = Compared {
+            size,
+            internal_date: None,
+            ..same.clone()
+        };
+        assert_eq!(judge(other), Likeness::Other);
+        assert_eq!(judge(Compared { uid: 2, ..same }), Likeness::Unknown);
+    }
 }

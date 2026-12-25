@@ -9,9 +9,10 @@ use crate::{
     alerts::{AlertKind, lock},
     clock,
     maintenance::{
-        backup::copies_of,
+        destination::copies_of,
         require_instance,
         rules::Rules,
+        settings::plain,
         state::{MAX_STATE, read_json, write_json},
     },
 };
@@ -20,7 +21,10 @@ use arcmail_core::{BlobHash, TenantId, Timestamp};
 use arcmail_meta::{ClockStatus, MetaDb};
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 /// Dans le dossier de données et dans chaque sauvegarde : le journal du client part avec lui.
 pub(crate) const FILE: &str = "abandoned.json";
@@ -142,6 +146,28 @@ impl Engine {
         Ok(all)
     }
 
+    /// Où l'instance a sauvegardé sans que ce soit relu ici : une copie y est peut-être encore.
+    fn unread_folders(&self, searched: Option<&Path>) -> Result<Vec<String>> {
+        let searched = searched.map(plain);
+        let used = self.shared().maintenance.settings.used_folders()?;
+        let day = |at| match jiff::Timestamp::from_second(at) {
+            Ok(at) => TimeZone::UTC.to_datetime(at).date().to_string(),
+            Err(_) => "date inconnue".into(),
+        };
+        let told = used.into_iter().filter_map(|(dir, folder)| {
+            let here = searched.as_ref() == Some(&dir);
+            let dir = dir.display();
+            match folder.emptied_at {
+                Some(at) if here => Some(format!(
+                    "{dir} avant le {}, où il a été repris vide",
+                    day(at)
+                )),
+                _ => (!here).then(|| dir.to_string()),
+            }
+        });
+        Ok(told.collect())
+    }
+
     /// Mêmes droits que la suppression d'un client.
     fn require_abandon(&self, access: &Access, id: TenantId) -> Result<()> {
         if !access.can_view_tenant(id) {
@@ -171,8 +197,8 @@ impl Engine {
         let searched = self.shared().maintenance.settings.load()?;
         let searched = searched.backup.destination;
         if let Some(destination) = &searched {
-            let instance = self.shared().maintenance.settings.instance()?;
-            if let Some(name) = copies_of(destination, instance, id)?.pop() {
+            let identity = self.backup_identity(destination)?;
+            if let Some(name) = copies_of(self.control(), destination, &identity, id)?.pop() {
                 tracing::info!(tenant = %id, snapshot = %name, "abandon refusé, une copie existe");
                 let what = "une sauvegarde contient ce client : le restaurer d'abord";
                 return Err(EngineError::Conflict(what));
@@ -183,7 +209,8 @@ impl Engine {
         let tenant = tenants.into_iter().find(|t| t.id == id);
         let name = tenant.ok_or(EngineError::NotFound)?.name;
         let aside = self.set_aside(id)?;
-        let statement = statement(id, &name, &reason, &searched, &rules, &aside);
+        let elsewhere = self.unread_folders(searched.as_deref())?;
+        let statement = statement(id, &name, &reason, &searched, &elsewhere, &rules, &aside);
         Ok(TenantLoss {
             tenant: id,
             name,
@@ -260,6 +287,7 @@ fn statement(
     name: &str,
     reason: &str,
     searched: &Option<PathBuf>,
+    elsewhere: &[String],
     rules: &Doubts,
     aside: &[String],
 ) -> String {
@@ -272,6 +300,12 @@ fn statement(
         Some(dir) => format!(" Aucune copie dans {}.", dir.display()),
         None => " Aucun dossier de sauvegarde n'est réglé : aucune copie n'a été cherchée.".into(),
     });
+    if !elsewhere.is_empty() {
+        text.push_str(&format!(
+            " D'AUTRES SAUVEGARDES DE L'INSTANCE N'ONT PAS ÉTÉ RELUES : {}. Y chercher ce client d'abord.",
+            elsewhere.join(" ; ")
+        ));
+    }
     text.push_str(&match &rules.unreadable {
         Some(why) => format!(
             " RÉTENTION ET GELS JURIDIQUES ILLISIBLES ({why}) : rien ne prouve que la loi permette \

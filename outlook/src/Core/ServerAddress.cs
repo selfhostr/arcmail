@@ -10,15 +10,20 @@ namespace Arcmail.Outlook.Core
 
         public Uri Root { get; }
 
+        /// <summary>Vrai si mot de passe et mails partent en clair vers une autre machine.</summary>
+        public bool Cleartext => Root.Scheme == Uri.UriSchemeHttp && !Root.IsLoopback;
+
+        public const string CleartextWarning = "Non chiffré : mot de passe et mails passent en clair.";
+
         public override string ToString() => Root.GetLeftPart(UriPartial.Authority);
 
-        /// <summary>`arcmail:8484` vaut `http://arcmail:8484`. Ni identifiant, ni chemin, ni paramètres.</summary>
+        /// <summary>`arcmail:8484` vaut `https://arcmail:8484` : le clair se demande en l'écrivant. Ni identifiant, ni chemin, ni paramètres.</summary>
         public static bool TryParse(string? input, out ServerAddress? address)
         {
             address = null;
             var text = input?.Trim();
             if (string.IsNullOrEmpty(text) || text!.Length > 512 || text.IndexOf('\\') >= 0) return false;
-            if (text.IndexOf("://", StringComparison.Ordinal) < 0) text = "http://" + text;
+            if (text.IndexOf("://", StringComparison.Ordinal) < 0) text = "https://" + text;
             if (!Uri.TryCreate(text, UriKind.Absolute, out var uri)) return false;
             if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) return false;
             if (uri.UserInfo.Length > 0 || uri.Host.Length == 0) return false;

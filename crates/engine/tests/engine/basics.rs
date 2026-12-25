@@ -333,3 +333,51 @@ fn relative_child() {
     let found = t.search(&admin, &SearchRequest::default()).unwrap();
     assert!(found.complete && found.total == 1);
 }
+
+/// Les mêmes octets, une fois annoncés comme image, une fois sous leur vrai nom : le texte se cherche, quel
+/// que soit l'ordre d'arrivée, et même s'ils arrivent avant l'extraction.
+#[test]
+fn a_document_first_seen_as_an_image_is_still_searchable() {
+    let words = "quetsche ".repeat(20);
+    let image = || file("scan.jpg", "image/jpeg", words.clone());
+    let note = || file("note.txt", "text/plain", words.clone());
+    for (first, second) in [(image(), note()), (note(), image())] {
+        for wait in [true, false] {
+            let w = World::new();
+            w.put_one(&mail(1, "un", vec![first.clone()]));
+            if wait {
+                w.drain();
+            }
+            w.put_one(&mail(2, "deux", vec![second.clone()]));
+            w.drain();
+            assert!(!w.find("quetsche").is_empty(), "attente {wait}");
+        }
+    }
+}
+
+/// Une base de la version 0.1.0 : l'image y a laissé son résultat.
+#[test]
+fn an_older_verdict_on_an_image_does_not_hide_the_document() {
+    let w = World::new();
+    let words = "quetsche ".repeat(20);
+    w.put_one(&mail(
+        1,
+        "un",
+        vec![file("scan.jpg", "image/jpeg", words.clone())],
+    ));
+    w.drain();
+    let base = rusqlite::Connection::open(w.tenant_dir().join("meta.sqlite")).unwrap();
+    base.execute(
+        "INSERT INTO extraction (hash, state, reason, extractor_version, updated_at) \
+         SELECT hash, 'skipped', 'image, son ou vidéo', 1, 0 FROM message_parts WHERE content_type LIKE 'image/%'",
+        [],
+    )
+    .unwrap();
+    w.put_one(&mail(
+        2,
+        "deux",
+        vec![file("note.txt", "text/plain", words)],
+    ));
+    w.drain();
+    assert!(!w.find("quetsche").is_empty());
+}

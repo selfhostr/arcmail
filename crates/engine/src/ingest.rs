@@ -7,19 +7,22 @@ use crate::{
     events,
     packs::{Content, Slot},
     prepare::{Prepared, prepare},
-    tenant::Tenant,
+    tenant::{Chore, Tenant},
 };
 use arcmail_core::{
-    ArchiveId, BlobHash, BlobKind, Checkpoint, FolderId, FolderPath, FolderState, IncomingMessage,
-    IngestOutcome, IngestSink, Origin, SinkError,
+    ArchiveId, BlobHash, BlobKind, Checkpoint, Described, FolderId, FolderPath, FolderState,
+    IncomingMessage, IngestOutcome, IngestSink, Likeness, Origin, SinkError,
 };
 use arcmail_journal::{Actor, KnownEvent, hashes_digest};
 use arcmail_meta::{
-    Error as MetaError, FolderInfo, IngestBatch, MessageContent, NewContent, NewFailure, NewMessage,
+    Compared, Error as MetaError, FolderInfo, IngestBatch, MessageContent, NewContent, NewFailure,
+    NewMessage,
 };
 use rayon::prelude::*;
+use serde_json::json;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -29,6 +32,8 @@ use std::{
 /// Au-delà, tous les contenus sont réécrits sans se fier à ce que la base annonce.
 const TRUSTING_ATTEMPTS: u32 = 3;
 const MAX_ATTEMPTS: u32 = 6;
+const ZEROED: &str = "archivé, mais le serveur l'a rendu avec des octets nuls : sans doute abîmé chez lui. \
+     Relu chaque jour, au cas où.";
 
 /// Destination des messages d'un client. S'obtient par `TenantHandle::sink`.
 #[derive(Clone)]
@@ -36,6 +41,9 @@ pub struct TenantSink {
     pub(crate) tenant: Arc<Tenant>,
     pub(crate) actor: Actor,
     pub(crate) tally: Option<Arc<Mutex<Tally>>>,
+    /// Dossiers dont cette synchronisation suit le point de reprise. Oublié entre-temps, parce que le
+    /// compte ou une règle a changé, il ne doit pas être rétabli par un lot déjà en route.
+    pub(crate) resumed: Arc<Mutex<HashSet<(ArchiveId, FolderPath)>>>,
 }
 
 /// Ce qu'un import doit savoir de ce que le sink a fait.
@@ -89,12 +97,93 @@ impl IngestSink for TenantSink {
         archive: ArchiveId,
         folder: &FolderPath,
     ) -> Result<FolderState, SinkError> {
+        let (sink, folder) = (self.clone(), folder.clone());
+        let read = move || {
+            let _op = sink.tenant.enter().map_err(|_| SinkError::ArchiveGone)?;
+            let state = sink.tenant.meta.folder_state(archive, &folder)?;
+            let mut resumed = lock(&sink.resumed);
+            if state.checkpoint.is_some() {
+                resumed.insert((archive, folder));
+            } else {
+                resumed.remove(&(archive, folder));
+            }
+            Ok(state)
+        };
+        tokio::task::spawn_blocking(read).await.map_err(storage)?
+    }
+
+    async fn archived_uids(
+        &self,
+        archive: ArchiveId,
+        folder: &FolderPath,
+        uid_validity: u32,
+        limit: u32,
+    ) -> Result<Vec<u32>, SinkError> {
         let (tenant, folder) = (Arc::clone(&self.tenant), folder.clone());
         let read = move || {
             let _op = tenant.enter().map_err(|_| SinkError::ArchiveGone)?;
-            Ok(tenant.meta.folder_state(archive, &folder)?)
+            let meta = &tenant.meta;
+            Ok(meta.archived_uids(archive, &folder, uid_validity, limit)?)
         };
         tokio::task::spawn_blocking(read).await.map_err(storage)?
+    }
+
+    async fn compare(
+        &self,
+        archive: ArchiveId,
+        folder: &FolderPath,
+        uid_validity: u32,
+        messages: Vec<Described>,
+    ) -> Result<Vec<Likeness>, SinkError> {
+        let (tenant, folder) = (Arc::clone(&self.tenant), folder.clone());
+        let read = move || {
+            let _op = tenant.enter().map_err(|_| SinkError::ArchiveGone)?;
+            // Lu par la même fonction que les messages archivés, sinon rien ne se compare. L'octet nul
+            // n'entre pas dans la base.
+            let id = |header: &[u8]| {
+                let info = catch_unwind(AssertUnwindSafe(|| arcmail_mime::inspect(header)));
+                Some(info.ok()?.message_id?.replace('\0', ""))
+            };
+            let compared = |m: Described| Compared {
+                uid: m.uid,
+                size: m.size.map(u64::from),
+                internal_date: m.internal_date,
+                message_id: id(&m.message_id),
+            };
+            let messages: Vec<_> = messages.into_iter().map(compared).collect();
+            let meta = &tenant.meta;
+            Ok(meta.compare(archive, &folder, uid_validity, &messages)?)
+        };
+        tokio::task::spawn_blocking(read).await.map_err(storage)?
+    }
+
+    async fn rewind(
+        &self,
+        archive: ArchiveId,
+        folder: &FolderPath,
+        certain: bool,
+    ) -> Result<bool, SinkError> {
+        let (sink, folder) = (self.clone(), folder.clone());
+        let write = move || {
+            let tenant = &sink.tenant;
+            let _op = tenant.enter().map_err(|_| SinkError::ArchiveGone)?;
+            let now = tenant.now();
+            let id = tenant.folder_id(archive, &folder).map_err(storage)?;
+            // Le nom d'un dossier est un contenu : le journal cite son numéro.
+            let data = json!({ "archive": archive, "folder": id, "certain": certain });
+            let system = events::system();
+            let event = events::queued_raw(now, &system, "mail_server_rewound", None, data);
+            let event = event.map_err(storage)?;
+            let done = tenant
+                .meta
+                .rewind_folder(archive, &folder, certain, now, &[event])?;
+            if done {
+                lock(&sink.resumed).remove(&(archive, folder));
+                tenant.wake(Chore::Journal);
+            }
+            Ok(done)
+        };
+        tokio::task::spawn_blocking(write).await.map_err(storage)?
     }
 
     async fn ingest(
@@ -318,6 +407,7 @@ impl TenantSink {
         }
 
         let mut request = IngestBatch {
+            resumed: lock(&self.resumed).contains(&(archive, folder.clone())),
             archive,
             folder: folder.clone(),
             now,
@@ -356,6 +446,9 @@ impl TenantSink {
             }
         };
         faults.hit("ingest.committed")?;
+        if checkpoint.is_some() {
+            lock(&self.resumed).insert((archive, folder.clone()));
+        }
         tenant.packs.rotate(&tenant.meta, &mut slot);
         drop(slot);
 
@@ -549,7 +642,16 @@ impl Tenant {
                 Place::Refused(reason) => Some(NewFailure {
                     origin: m.origin.clone(),
                     reason: reason.clone(),
+                    archived: false,
                 }),
+                // Un fichier importé est ce qu'il est ; un serveur rendra peut-être mieux un jour.
+                Place::At(_) if matches!(m.origin, Origin::Imap { .. }) && m.raw.contains(&0) => {
+                    Some(NewFailure {
+                        origin: m.origin.clone(),
+                        reason: ZEROED.to_owned(),
+                        archived: true,
+                    })
+                }
                 _ => None,
             })
             .collect();
@@ -573,6 +675,7 @@ impl Tenant {
         out.extend(announced.into_iter().map(|(uid, reason)| NewFailure {
             origin: Origin::Imap { uid_validity, uid },
             reason,
+            archived: false,
         }));
         Ok(out)
     }

@@ -2,21 +2,26 @@
 //! mail, avec sa propre connexion. Il ne décide rien : l'appelant dit quels UID supprimer, après avoir
 //! tout vérifié. Règles et déroulement : `docs/nettoyage.md`.
 //!
-//! Commandes émises en plus de la lecture : SELECT, `UID STORE ±FLAGS.SILENT (\Deleted)` et
+//! Commandes de lecture en plus de celles de la synchronisation : NAMESPACE et MYRIGHTS. Commandes qui
+//! écrivent : SELECT, `UID STORE ±FLAGS.SILENT (\Deleted)` et
 //! `UID EXPUNGE`. Jamais CLOSE ni un EXPUNGE sans UID : ils effaceraient ce que d'autres ont marqué.
 
 use crate::{
     CancelToken, FolderInfo, ImapConfig, ImapError,
     date::parse_internal_date,
     download::uid_set,
+    ownership::is_personal,
     session::Session,
-    wire::{Arg, Completion, Status, WireError, parse},
+    wire::{Arg, Completion, Limits, Status, WireError, parse},
 };
-use arcmail_core::Timestamp;
+use arcmail_core::{BlobHash, Timestamp};
 use async_imap::imap_proto::{
     AttributeValue, MailboxDatum, MessageSection, Response, ResponseCode, SectionPath,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    time::Duration,
+};
 
 /// Droit d'envoyer une commande d'écriture. Son champ est privé : aucun autre module ne peut en
 /// fabriquer un, le compilateur s'en charge.
@@ -25,6 +30,12 @@ pub(crate) struct WritePermit(());
 const PERMIT: WritePermit = WritePermit(());
 /// Messages décrits par commande de lecture.
 const CHUNK: usize = 500;
+/// Description de [`CHUNK`] messages : 8 Kio chacun.
+const MAX_ANSWER: u64 = 4 * 1024 * 1024;
+/// Octets de messages entiers demandés en une commande. Un plus gros est relu seul.
+const READ_BACK: u64 = 8 * 1024 * 1024;
+/// Débit en dessous duquel une relecture est abandonnée, en octets par seconde.
+const SLOWEST: u64 = 32 * 1024;
 /// Un en-tête Message-ID seul : au-delà, le serveur envoie autre chose.
 const MAX_HEADER: u64 = 64 * 1024;
 const DELETED: &str = "\\Deleted";
@@ -83,6 +94,9 @@ pub struct ServerMessage {
     pub flags: Vec<String>,
     /// Demandé par [`CleanupSession::inspect`] seulement. `None` : aucun, ou plusieurs.
     pub message_id: Option<Vec<u8>>,
+    /// Empreinte du message entier, relu sur le serveur par [`CleanupSession::read_back`]. `None` : pas
+    /// demandée, ou le serveur ne le rend pas.
+    pub content: Option<BlobHash>,
 }
 
 impl ServerMessage {
@@ -168,6 +182,7 @@ struct Seen {
     date: Option<String>,
     flags: Option<Vec<String>>,
     header: Option<Vec<u8>>,
+    content: Option<BlobHash>,
 }
 
 fn count(n: usize) -> u64 {
@@ -237,10 +252,21 @@ impl Heard {
                     data,
                     ..
                 } => seen.header = Some(data.unwrap_or_default().into_owned()),
+                // Rien d'autre qu'une empreinte n'est gardé en mémoire. IMAP interdit l'octet nul dans un
+                // message : c'est la marque d'un fichier mal relu. Un serveur qui l'abîme à chaque lecture
+                // rendrait deux fois le même contenu, sans que l'original soit archivé.
+                AttributeValue::BodySection {
+                    section: None,
+                    index: None,
+                    data: Some(data),
+                } if !data.contains(&0) => seen.content = Some(BlobHash::of(&data)),
                 _ => {}
             }
         }
-        let described = seen.size.is_some() || seen.date.is_some() || seen.header.is_some();
+        let described = seen.size.is_some()
+            || seen.date.is_some()
+            || seen.header.is_some()
+            || seen.content.is_some();
         match uid {
             Some(uid) if asked.contains(&uid) => {
                 if !self.messages.entry(uid).or_default().merge(seen) {
@@ -278,6 +304,7 @@ impl Seen {
         keep(&mut self.size, new.size)
             && keep(&mut self.date, new.date)
             && keep(&mut self.header, new.header)
+            && keep(&mut self.content, new.content)
     }
 
     fn message(&self, uid: u32) -> Option<ServerMessage> {
@@ -287,6 +314,7 @@ impl Seen {
             internal_date: self.date.as_deref().and_then(parse_internal_date),
             flags: self.flags.clone()?,
             message_id: self.header.as_deref().and_then(message_id),
+            content: self.content,
         })
     }
 }
@@ -312,6 +340,8 @@ pub struct CleanupSession {
     /// Numérotation du dossier ouvert.
     uid_validity: Option<u32>,
     writable: bool,
+    /// Le dossier ouvert est à la personne.
+    personal: bool,
 }
 
 impl CleanupSession {
@@ -328,11 +358,12 @@ impl CleanupSession {
             session,
             uid_validity: None,
             writable: false,
+            personal: false,
         })
     }
 
-    /// Les dossiers du serveur. Une liste en partie illisible est refusée : un nom perdu cacherait
-    /// peut-être deux dossiers de même chemin.
+    /// Les dossiers du serveur, avec ceux qui sont à la personne. Une liste en partie illisible est
+    /// refusée : un nom perdu cacherait peut-être deux dossiers de même chemin.
     pub async fn folders(&mut self) -> Result<Vec<FolderInfo>> {
         let listing = self.session.list().await.map_err(CleanupError::Imap)?;
         if listing.unreadable > 0 {
@@ -342,7 +373,38 @@ impl CleanupSession {
             );
             return Err(CleanupError::Inconsistent(what));
         }
-        Ok(listing.folders)
+        let mut folders = listing.folders;
+        let spaces = self.session.namespaces().await?;
+        for folder in &mut folders {
+            folder.personal = is_personal(&spaces, &folder.wire_name, &folder.path);
+        }
+        self.doubt_rights(&mut folders).await?;
+        Ok(folders)
+    }
+
+    /// Sur un serveur qui dit nos droits, on administre ses propres dossiers, rarement ceux des autres.
+    /// La boîte de réception, toujours à la personne, dit si ce serveur s'y tient : sinon ses réponses
+    /// n'apprennent rien. Ce droit n'est jamais une preuve, seule son absence compte.
+    async fn doubt_rights(&mut self, folders: &mut [FolderInfo]) -> Result<()> {
+        if !self.session.capabilities.contains("ACL") {
+            return Ok(());
+        }
+        let administers =
+            |rights: &Option<String>| rights.as_ref().is_some_and(|r| r.contains('a'));
+        let inbox = self.session.rights(&["INBOX"]).await?;
+        if !inbox.iter().all(administers) {
+            return Ok(());
+        }
+        let mut asked: Vec<&mut FolderInfo> = folders
+            .iter_mut()
+            .filter(|f| f.personal && !f.wire_name.eq_ignore_ascii_case("INBOX"))
+            .collect();
+        let names: Vec<&str> = asked.iter().map(|f| f.wire_name.as_str()).collect();
+        let rights = self.session.rights(&names).await?;
+        for (folder, rights) in asked.iter_mut().zip(&rights) {
+            folder.personal = administers(rights);
+        }
+        Ok(())
     }
 
     /// Ne se déconnecte jamais par CLOSE, qui effacerait tout ce qui est marqué.
@@ -351,7 +413,25 @@ impl CleanupSession {
     }
 
     async fn read(&mut self, command: &str, asked: &HashSet<u32>, heard: &mut Heard) -> Result<()> {
-        self.session.wire.max_literal = MAX_HEADER;
+        self.read_up_to(MAX_HEADER, command, asked, heard).await
+    }
+
+    async fn read_up_to(
+        &mut self,
+        literal: u64,
+        command: &str,
+        asked: &HashSet<u32>,
+        heard: &mut Heard,
+    ) -> Result<()> {
+        self.session.wire.limits = match command.starts_with("UID SEARCH") {
+            true => Limits::search(),
+            // Des drapeaux démesurés ne se tronquent pas ici : l'un d'eux protège peut-être le message.
+            false => Limits {
+                literal,
+                answer: MAX_ANSWER.max(literal.saturating_mul(2)),
+                ..Limits::default()
+            },
+        };
         let done = self
             .session
             .wire
@@ -400,7 +480,15 @@ impl CleanupSession {
         })
     }
 
-    /// Ouvre un dossier en écriture (SELECT). `Renumbered` s'il n'a plus cette numérotation.
+    /// Combien de messages contient un dossier auquel on ne touchera pas.
+    pub async fn count(&mut self, folder: &FolderInfo) -> Result<u64> {
+        self.close();
+        let selected = self.session.examine(&folder.wire_name).await?;
+        Ok(selected.map_err(CleanupError::Refused)?.exists.into())
+    }
+
+    /// Ouvre un dossier en écriture (SELECT). `Renumbered` s'il n'a plus cette numérotation. Un dossier
+    /// qui n'est pas à la personne s'ouvre aussi, mais seulement pour y retirer nos drapeaux.
     pub async fn select(&mut self, folder: &FolderInfo, uid_validity: u32) -> Result<()> {
         self.close();
         let mut heard = Heard::default();
@@ -428,18 +516,74 @@ impl CleanupSession {
         }
         self.uid_validity = Some(uid_validity);
         self.writable = true;
+        self.personal = folder.personal;
         Ok(())
     }
 
     fn close(&mut self) {
         self.uid_validity = None;
         self.writable = false;
+        self.personal = false;
     }
 
     /// Relit ces messages juste avant de les supprimer. Un UID absent du résultat n'est plus là.
     pub async fn inspect(&mut self, uids: &[u32]) -> Result<Vec<ServerMessage>> {
         let what = "RFC822.SIZE INTERNALDATE FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]";
         self.look(uids, what).await
+    }
+
+    /// Relit ces messages en entier et note leur empreinte : ce qui va disparaître vaut-il ce qui est
+    /// archivé ? Un message que le serveur ne rend pas, ou plus, ou abîmé, reste sans empreinte.
+    pub async fn read_back(&mut self, messages: &mut [ServerMessage]) -> Result<()> {
+        let mut rest = messages;
+        while let Some(first) = rest.first() {
+            let mut bytes = first.size;
+            let more = rest[1..].iter().take_while(|m| {
+                bytes = bytes.saturating_add(m.size);
+                bytes <= READ_BACK
+            });
+            let count = 1 + more.count();
+            let (group, after) = rest.split_at_mut(count);
+            rest = after;
+            match self.fingerprint(group).await {
+                Err(CleanupError::Refused(_)) if count > 1 => {
+                    for one in group.chunks_mut(1) {
+                        self.fingerprint_one(one).await?;
+                    }
+                }
+                Err(CleanupError::Refused(_)) => {}
+                other => other?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn fingerprint_one(&mut self, one: &mut [ServerMessage]) -> Result<()> {
+        match self.fingerprint(one).await {
+            Err(CleanupError::Refused(_)) => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn fingerprint(&mut self, group: &mut [ServerMessage]) -> Result<()> {
+        let uids: Vec<u32> = group.iter().map(|m| m.uid).collect();
+        let bytes = group.iter().fold(0u64, |n, m| n.saturating_add(m.size));
+        let largest = group.iter().map(|m| m.size).max().unwrap_or(0);
+        // Un contenu plus long que prévu est un autre contenu, pas une panne : il a la place de le dire.
+        let literal = largest.saturating_mul(2).saturating_add(READ_BACK);
+        let command = format!("UID FETCH {} (UID BODY.PEEK[])", uid_set(&uids));
+        let asked = uids.iter().copied().collect();
+        let mut heard = Heard::default();
+        let usual = self.session.wire.command_timeout;
+        self.session.wire.command_timeout = usual.max(Duration::from_secs(bytes / SLOWEST));
+        let read = self.read_up_to(literal, &command, &asked, &mut heard).await;
+        self.session.wire.command_timeout = usual;
+        read?;
+        heard.sound()?;
+        for message in group {
+            message.content = heard.messages.get(&message.uid).and_then(|s| s.content);
+        }
+        Ok(())
     }
 
     /// Ce que le serveur dit de ces UID, et seulement si deux commandes sont d'accord sur ceux qui
@@ -541,6 +685,15 @@ impl CleanupSession {
         go_on: &(dyn Fn() -> bool + Send + Sync),
     ) -> Outcome {
         let uids: Vec<u32> = batch.iter().map(|m| m.uid).collect();
+        // L'appelant l'a déjà écarté : ceci tient même s'il se trompe.
+        if self.writable && !self.personal && !uids.is_empty() {
+            let what = "ce dossier n'est pas à la personne";
+            return Outcome {
+                left: uids,
+                trouble: Some(CleanupError::Refused(what.into())),
+                ..Outcome::default()
+            };
+        }
         if uids.is_empty() || !go_on() {
             return Outcome {
                 trouble: (!uids.is_empty()).then_some(CleanupError::Stopped),

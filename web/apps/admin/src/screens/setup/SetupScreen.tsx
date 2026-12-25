@@ -30,7 +30,7 @@ export function SetupScreen() {
   const check = () => {
     if (!adminDone) {
       if (!token.trim() || !name.trim() || !password) return s.required;
-      if ([...password].length < 10) return s.short;
+      if ([...password].length < 12) return s.short;
       if (password !== again) return s.differ;
     }
     return tenant.trim() ? null : s.required;

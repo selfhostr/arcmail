@@ -22,6 +22,9 @@ fn uptime() -> i64 {
     rustix::time::clock_gettime(rustix::time::ClockId::Boottime).tv_sec
 }
 
+/// La mémoire suit le nombre de fils, pas le nombre de cœurs de la machine.
+const MAX_THREADS: usize = 8;
+
 /// Réglages du processus. Ce qui se règle en cours de route vit dans `arcmail_control::Settings`.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -45,7 +48,16 @@ pub struct EngineConfig {
     pub ingest_bytes: u64,
     /// Messages téléchargés et pas encore archivés, pour toutes les synchronisations ensemble.
     pub sync_memory: MemoryPool,
+    /// Fils de calcul de l'archivage et de l'indexation ; autant, à part, pour les extraits des
+    /// recherches : une recherche ne retient pas l'archivage. Chacun peut tenir un message entier.
     pub cpu_threads: usize,
+    /// Mémoire pour reconstruire des messages, à deux fois leur taille : index et extraction ensemble.
+    /// Les recherches en ont la moitié, à part.
+    pub rebuild_bytes: u64,
+    /// Passé ce temps, une recherche rend ses résultats sans chercher d'autres extraits.
+    pub excerpt_time: Duration,
+    /// Temps d'extraction accordé aux pièces d'un même message. Le reste est abandonné, et le dit.
+    pub message_extract_time: Duration,
     /// Sous-processus d'extraction simultanés.
     pub extract_parallelism: usize,
     /// `None` : l'exécutable courant, qui doit alors commencer par
@@ -80,7 +92,11 @@ impl Default for EngineConfig {
             open_packs: 64,
             ingest_bytes: 256 << 20,
             sync_memory: MemoryPool::new(256 << 20),
-            cpu_threads: std::thread::available_parallelism().map_or(2, usize::from),
+            cpu_threads: std::thread::available_parallelism()
+                .map_or(2, |n| n.get().min(MAX_THREADS)),
+            rebuild_bytes: 512 << 20,
+            excerpt_time: Duration::from_secs(10),
+            message_extract_time: Duration::from_secs(120),
             extract_parallelism: 2,
             extractor: None,
             index: IndexOptions::default(),

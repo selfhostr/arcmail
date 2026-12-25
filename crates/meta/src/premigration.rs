@@ -51,7 +51,8 @@ impl Probe<'static> {
     }
 }
 
-fn free_space(dir: &Path) -> io::Result<u64> {
+/// Octets libres pour nous sur le disque de ce dossier.
+pub fn free_space(dir: &Path) -> io::Result<u64> {
     let stat = rustix::fs::statvfs(dir)?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }

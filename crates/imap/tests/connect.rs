@@ -2,14 +2,17 @@
 
 mod common;
 
-use arcmail_imap::{ADDRESS_REFUSED, ImapConfig, ImapError, Security, test_connection};
+use arcmail_imap::{ImapConfig, ImapError, Security, test_connection};
 use common::{
     config,
     server::{PASSWORD, Server, Tls, certificate},
     sink::MemorySink,
     sync,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 fn logins(server: &Server) -> usize {
     server
@@ -250,11 +253,19 @@ async fn only_allowed_networks_are_contacted() {
     })
     .await;
     let mut cfg = config(server.port, PASSWORD);
-    cfg.allowed_networks = vec!["10.0.0.0/8".parse().unwrap()];
-    let error = test_connection(&cfg).await.unwrap_err();
-    assert_eq!(error, ImapError::Config(ADDRESS_REFUSED.into()));
-    let report = sync(&cfg, &MemorySink::default()).await;
-    assert_eq!(report.error, Some(error));
+    // Sans réglage, la machine elle-même est fermée ; « tout Internet » n'y change rien.
+    for networks in [vec![], vec!["10.0.0.0/8"], vec!["0.0.0.0/0", "::/0"]] {
+        cfg.allowed_networks = networks.iter().map(|n| n.parse().unwrap()).collect();
+        for host in ["127.0.0.1", "localhost", "::ffff:127.0.0.1", "0.0.0.0"] {
+            cfg.host = host.into();
+            let error = test_connection(&cfg).await.unwrap_err();
+            assert_eq!(error, ImapError::AddressRefused, "{host} avec {networks:?}");
+        }
+        let report = sync(&cfg, &MemorySink::default()).await;
+        assert_eq!(report.error, Some(ImapError::AddressRefused));
+    }
+    let said = ImapError::AddressRefused.to_string();
+    assert!(said.contains("administrateur de l'instance"), "{said}");
     assert_eq!(
         logins(&server),
         0,
@@ -262,6 +273,19 @@ async fn only_allowed_networks_are_contacted() {
     );
 
     // Le nom est résolu puis contrôlé : `localhost` n'échappe pas à la règle.
+    cfg.host = "localhost".into();
     cfg.allowed_networks = vec!["127.0.0.0/8".parse().unwrap(), "::1/128".parse().unwrap()];
     test_connection(&cfg).await.unwrap();
+}
+
+/// Quelqu'un attend le résultat : un serveur muet ne le retient pas deux minutes.
+#[tokio::test]
+async fn a_test_never_lasts() {
+    let server = Server::start(|s| s.mute = Some(("CAPABILITY".into(), 1))).await;
+    let mut cfg = config(server.port, PASSWORD);
+    cfg.test_timeout = Duration::from_millis(100);
+    let started = std::time::Instant::now();
+    let end = test_connection(&cfg).await;
+    assert!(matches!(end, Err(ImapError::Connect(_))), "{end:?}");
+    assert!(started.elapsed() < Duration::from_secs(3));
 }

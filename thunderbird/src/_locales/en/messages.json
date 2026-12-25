@@ -8,6 +8,12 @@
   "serverAddress": {
     "message": "Server address"
   },
+  "cleartext": {
+    "message": "Not encrypted: your password and mail travel in clear."
+  },
+  "clearShort": {
+    "message": "Not encrypted"
+  },
   "addressLocked": {
     "message": "Set by your organisation."
   },

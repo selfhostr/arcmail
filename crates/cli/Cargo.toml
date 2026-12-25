@@ -32,6 +32,8 @@ hyper = { version = "1.13.1", features = ["http1", "server"] }
 hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
 # Saisie masquée des mots de passe.
 rpassword = "7.5.5"
+# Aucun vidage mémoire du serveur, sans `unsafe` chez nous.
+rustix = { version = "1.1.6", features = ["process"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

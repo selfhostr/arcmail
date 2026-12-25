@@ -8,6 +8,7 @@ use crate::{
     error::{Context, Error, Result},
     event::{Actor, Event, KnownEvent},
     files::{self, date_of, month_name, next_line},
+    folder::open_plain,
     format::{self, genesis},
     lock_dir, refuse_if_damaged,
     scan::{self, Anomaly, AnomalyKind, MAX_SIDE_FILE, VerifyReport},
@@ -83,7 +84,7 @@ pub struct JournalFile {
 
 fn hash_file(path: &Path) -> io::Result<(u64, BlobHash)> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update_reader(File::open(path)?)?;
+    hasher.update_reader(open_plain(path)?)?;
     Ok((hasher.count(), BlobHash(*hasher.finalize().as_bytes())))
 }
 

@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use mail_parser::Encoding;
 
+use crate::inspect;
 use crate::scan::{self, Kind, MAX_ENTITIES};
 
 /// Taille décodée à partir de laquelle une partie base64 est extraite.
@@ -227,40 +228,66 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Reconstruit le message d'une recette. `fetch` rend le contenu d'une partie.
-///
-/// Le résultat est vérifié contre l'empreinte de l'original : une recette ou une partie altérée
-/// donne une erreur, jamais un message différent.
-pub fn join<E>(
-    recipe: &[u8],
-    mut fetch: impl FnMut(&BlobHash) -> Result<Vec<u8>, E>,
-) -> Result<Vec<u8>, JoinError<E>> {
-    let mut r = Reader(recipe);
-    if r.array::<4, E>()? != *MAGIC {
-        return Err(JoinError::Malformed("signature absente"));
+/// Un segment de recette, sa longueur déjà bornée par ce que la recette annonce.
+enum Segment<'a> {
+    Literal(&'a [u8]),
+    Part {
+        hash: BlobHash,
+        len: u64,
+        wrap: Option<Wrap>,
+    },
+}
+
+struct Recipe<'a> {
+    rest: Reader<'a>,
+    total: u64,
+    expected: BlobHash,
+    /// Octets du message que les segments déjà lus représentent.
+    done: u64,
+}
+
+impl<'a> Recipe<'a> {
+    fn open<E>(recipe: &'a [u8]) -> Result<Self, JoinError<E>> {
+        let mut r = Reader(recipe);
+        if r.array::<4, E>()? != *MAGIC {
+            return Err(JoinError::Malformed("signature absente"));
+        }
+        let [version] = r.array::<1, E>()?;
+        if version != RECIPE_VERSION {
+            return Err(JoinError::UnsupportedVersion(version));
+        }
+        let total = r.u64()?;
+        if total > MAX_MESSAGE_LEN {
+            return Err(JoinError::Malformed("taille annoncée trop grande"));
+        }
+        let expected = BlobHash(r.array()?);
+        Ok(Self {
+            rest: r,
+            total,
+            expected,
+            done: 0,
+        })
     }
-    let [version] = r.array::<1, E>()?;
-    if version != RECIPE_VERSION {
-        return Err(JoinError::UnsupportedVersion(version));
-    }
-    let total = r.u64()?;
-    if total > MAX_MESSAGE_LEN {
-        return Err(JoinError::Malformed("taille annoncée trop grande"));
-    }
-    let expected = BlobHash(r.array()?);
-    let total_len =
-        usize::try_from(total).map_err(|_| JoinError::Malformed("taille annoncée trop grande"))?;
-    let mut out = Vec::with_capacity(total_len.min(MAX_PREALLOC));
-    let too_long = || JoinError::Malformed("plus long que la taille annoncée");
-    while !r.0.is_empty() {
-        let left = total - out.len() as u64;
-        match r.array::<1, E>()? {
+
+    /// Segment suivant, `None` à la fin d'une recette qui a la longueur annoncée.
+    fn next<E>(&mut self) -> Result<Option<Segment<'a>>, JoinError<E>> {
+        let r = &mut self.rest;
+        if r.0.is_empty() {
+            return if self.done == self.total {
+                Ok(None)
+            } else {
+                Err(JoinError::Malformed("plus court que la taille annoncée"))
+            };
+        }
+        let left = self.total - self.done;
+        let too_long = || JoinError::Malformed("plus long que la taille annoncée");
+        let (segment, written) = match r.array::<1, E>()? {
             [TAG_LITERAL] => {
                 let len = r.u64()?;
                 if len > left {
                     return Err(too_long());
                 }
-                out.extend_from_slice(r.take(len)?);
+                (Segment::Literal(r.take(len)?), len)
             }
             [tag @ (TAG_BASE64 | TAG_VERBATIM)] => {
                 let hash = BlobHash(r.array()?);
@@ -283,26 +310,98 @@ pub fn join<E>(
                     Some(wrap) => encoded_len(len, wrap),
                     None => Some(len),
                 };
-                if written.is_none_or(|w| w > left) {
-                    return Err(too_long());
-                }
-                let data = fetch(&hash).map_err(JoinError::Fetch)?;
-                if data.len() as u64 != len {
-                    return Err(JoinError::Mismatch);
-                }
-                match wrap {
-                    Some(wrap) => encode(&data, wrap, &mut out),
-                    None => out.extend_from_slice(&data),
-                }
+                let written = written.filter(|&w| w <= left).ok_or_else(too_long)?;
+                (Segment::Part { hash, len, wrap }, written)
             }
             _ => return Err(JoinError::Malformed("segment inconnu")),
+        };
+        self.done += written;
+        Ok(Some(segment))
+    }
+}
+
+fn put_part<E>(
+    out: &mut Vec<u8>,
+    hash: &BlobHash,
+    len: u64,
+    wrap: Option<Wrap>,
+    fetch: &mut impl FnMut(&BlobHash) -> Result<Vec<u8>, E>,
+) -> Result<(), JoinError<E>> {
+    let data = fetch(hash).map_err(JoinError::Fetch)?;
+    if data.len() as u64 != len {
+        return Err(JoinError::Mismatch);
+    }
+    match wrap {
+        Some(wrap) => encode(&data, wrap, out),
+        None => out.extend_from_slice(&data),
+    }
+    Ok(())
+}
+
+/// Taille et empreinte de l'original qu'une recette annonce, sans rien reconstruire. [`join`] ne
+/// rend jamais plus que cette taille : c'est ce qui permet de borner la mémoire avant de lire.
+pub fn announced(recipe: &[u8]) -> Option<(u64, BlobHash)> {
+    let recipe = Recipe::open::<()>(recipe).ok()?;
+    Some((recipe.total, recipe.expected))
+}
+
+/// Reconstruit le message d'une recette. `fetch` rend le contenu d'une partie.
+///
+/// Le résultat est vérifié contre l'empreinte de l'original : une recette ou une partie altérée
+/// donne une erreur, jamais un message différent.
+pub fn join<E>(
+    recipe: &[u8],
+    mut fetch: impl FnMut(&BlobHash) -> Result<Vec<u8>, E>,
+) -> Result<Vec<u8>, JoinError<E>> {
+    let mut recipe = Recipe::open(recipe)?;
+    let total_len = usize::try_from(recipe.total)
+        .map_err(|_| JoinError::Malformed("taille annoncée trop grande"))?;
+    let mut out = Vec::with_capacity(total_len.min(MAX_PREALLOC));
+    while let Some(segment) = recipe.next()? {
+        match segment {
+            Segment::Literal(bytes) => out.extend_from_slice(bytes),
+            Segment::Part { hash, len, wrap } => {
+                put_part(&mut out, &hash, len, wrap, &mut fetch)?;
+            }
         }
     }
-    if out.len() as u64 != total {
-        return Err(JoinError::Malformed("plus court que la taille annoncée"));
-    }
-    if BlobHash::of(&out) != expected {
+    if BlobHash::of(&out) != recipe.expected {
         return Err(JoinError::Mismatch);
     }
     Ok(out)
+}
+
+/// Le `body_text` de [`crate::inspect`] tiré d'une recette, en ne demandant à `fetch` que les
+/// parties qui sont des corps : les pièces jointes ne sont ni lues ni ré-encodées.
+///
+/// Sans le message entier, son empreinte n'est pas recalculée : `fetch` doit vérifier chaque
+/// contenu, et l'appelant celle que la recette annonce ([`announced`]).
+pub fn body_from_recipe<E>(
+    recipe: &[u8],
+    mut fetch: impl FnMut(&BlobHash) -> Result<Vec<u8>, E>,
+) -> Result<String, JoinError<E>> {
+    let mut recipe = Recipe::open(recipe)?;
+    // Le message sans ses parties, et la place de chacune : sa structure est la même.
+    let mut skeleton = Vec::new();
+    let mut parts = Vec::new();
+    while let Some(segment) = recipe.next()? {
+        match segment {
+            Segment::Literal(bytes) => skeleton.extend_from_slice(bytes),
+            Segment::Part { hash, len, wrap } => parts.push((skeleton.len(), hash, len, wrap)),
+        }
+    }
+    let bodies = inspect::body_ranges(&skeleton);
+    parts.retain(|(at, ..)| bodies.iter().any(|b| b.start <= *at && *at <= b.end));
+    if !parts.is_empty() {
+        let mut filled = Vec::new();
+        let mut copied = 0;
+        for (at, hash, len, wrap) in parts {
+            filled.extend_from_slice(skeleton.get(copied..at).unwrap_or_default());
+            put_part(&mut filled, &hash, len, wrap, &mut fetch)?;
+            copied = at;
+        }
+        filled.extend_from_slice(skeleton.get(copied..).unwrap_or_default());
+        skeleton = filled;
+    }
+    Ok(inspect::body_text(&skeleton))
 }

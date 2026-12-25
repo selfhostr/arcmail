@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used)]
 
 use arcmail_core::BlobHash;
-use arcmail_mime::{extract_part, inspect, join, split};
+use arcmail_mime::{body_from_recipe, extract_part, inspect, join, split};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -72,6 +72,9 @@ fn every_real_message_survives() {
                         let back = join(&split.recipe, |h| by_hash.get(h).cloned().ok_or(()));
                         assert!(back.is_ok_and(|b| b == *raw), "différent : {}", at());
                         let info = inspect(raw);
+                        let body =
+                            body_from_recipe(&split.recipe, |h| by_hash.get(h).cloned().ok_or(()));
+                        assert!(body.is_ok_and(|b| b == info.body_text), "corps : {}", at());
                         for part in &info.parts {
                             let (got, bytes) = extract_part(raw, part.ordinal)
                                 .unwrap_or_else(|| panic!("pièce absente : {}", at()));

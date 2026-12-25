@@ -16,7 +16,7 @@ client est refusée avant toute écriture. SQL simple, portable vers Postgres (c
 | threads | conversations, effacées avec leur dernier message |
 | instances | présences (message, dossier, UID), date de référence |
 | failures, jobs, sync_runs | ce qui a échoué et ce qui a tourné |
-| size_mismatches | messages archivés à une autre taille que celle annoncée, tant que personne n'a confirmé les avoir vus |
+| size_mismatches | messages que le serveur a peut-être abîmés (autre taille que celle annoncée, octets nuls, contenu changé depuis), tant que personne n'a confirmé les avoir vus |
 | retention, legal_holds | politique, gels |
 | expiry_policy, expiry_runs, expired_messages | vieux mails : réglage du client, passages, empreintes de ce qui a été supprimé |
 | cleanup_policies, cleanup_runs | nettoyage de la boîte : réglage par compte et ce que l'aperçu confirmé annonçait, passages |
@@ -37,8 +37,13 @@ client est refusée avant toute écriture. SQL simple, portable vers Postgres (c
 - **Rejeu** : avec la même date de lot, rien ne change, essais d'échec compris.
 - **Même UID, contenu différent** : les deux sont gardés (journalisé). `AlreadyPresent` seulement
   si dossier, UIDVALIDITY, UID et contenu concordent.
+- **Point de reprise oublié** (`folders.last_uid` vide, UIDVALIDITY gardée) : le dossier sera relu depuis le
+  début. Quand le serveur réutilise des UID, quand le compte change de boîte, quand la suppression des vieux
+  mails cesse d'écarter. `meta` garde sous `rewound:<dossier>` la date du
+  premier cas, et sous `suspected:<dossier>` celle d'un soupçon que rien n'a confirmé.
 - **UIDVALIDITY changé** : une présence périmée du même message dans le dossier prend le nouvel
   UID, une seule fois chacune. Date de référence d'origine conservée.
+- **Listes** : objet à 1000 octets, 20 adresses, pas de conversation au-delà d'une clé de 1000 octets ; une page s'arrête à 4 Mio de JSON ou 64 Mio lus, avec le curseur de la suite.
 - **Conversation** : une `thread_key` vide n'en forme aucune, sa liste est toujours vide.
 - **Échéance jamais stockée** : calculée à la lecture depuis `ref_date` et la politique en vigueur,
   donc durcissement et assouplissement valent aussitôt pour l'existant. L'appelant journalise
@@ -60,6 +65,22 @@ client est refusée avant toute écriture. SQL simple, portable vers Postgres (c
   L'écart refusé attend `accept_clock` (administrateur), qui remplit la réserve et ramène à cette heure
   les présences datées à plus d'un an après. Le moteur compare à l'ouverture, toutes les demi-heures et
   avant chaque suppression, alerte, et journalise.
+- **Ce qui est supprimé quitte le fichier** : `secure_delete=ON` à l'écriture. Objets, adresses et noms de
+  pièces sont remis à zéro dans la transaction qui les supprime ; le WAL en garde des images jusqu'à ce que
+  d'autres les recouvrent. Une exception vient de SQLite : quand une page se partage ou fusionne, des cellules
+  déplacées laissent une copie dans sa place libre, que leur suppression plus tard ne touche pas. Mesuré sur
+  9 109 messages, dont cinq archives sur six supprimées : aucun objet ni adresse, des miettes d'empreintes et
+  de nombres. Les sauvegardes n'en ont pas (`VACUUM INTO`). La version 0.1.0 n'effaçait rien : `wipe_step` (`wipe.rs`) relit une fois chaque
+  page, 1 000 par transaction, et remet à zéro sa seule place libre. Une page n'est touchée que si ses
+  cellules, relues une par une, et son en-tête s'accordent à l'octet près. Il passe par `sqlite_dbpage`
+  (`-DSQLITE_ENABLE_DBPAGE_VTAB`, `.cargo/config.toml`). Lancé par le premier contrôle qui trouve la base
+  saine, au rythme de l'entretien, repris après un arrêt ; `wiped_at` et `wipe_next` dans `meta`. Un
+  `VACUUM` arrêterait les écritures pendant des minutes à 25 Go. Une base de plus de 128 Go n'est pas
+  nettoyée ainsi : le journal du serveur le dit. Mesuré à 300 000 messages (720 Mo) : 4 à 5 s, un pas 0,7 à
+  1,5 s au pire sur un disque chargé, environ 30 000 pages réécrites. `secure_delete` n'écrit pas un octet de
+  plus à l'ingestion (9,5 Ko par message avec et sans).
+- **Sauvegarde** : `copy_database` (`VACUUM INTO`) n'écrit que ce qui vit dans la base ; une base abîmée,
+  qu'il refuse, est copiée page par page (`copy_pages`), restes compris.
 - **Compte** : contrôle groupé de ses archives, puis tout est marqué en une transaction. La ligne
   et le secret sont effacés (octets mis à zéro) avec la dernière purge ; le WAL et les sauvegardes
   antérieures peuvent les contenir encore. Pas de clé étrangère vers le compte : traces et gels
@@ -206,6 +227,9 @@ disque, des `fsync` ont attendu jusqu'à 10 s avec les deux réglages.
 - Les doublons écrits en trop dans un pack et les restes d'un arrêt ne sont pas comptés dans
   `dead_bytes`. Un pack qui ne contient que cela est effaçable.
 - `check_integrity` parcourt toute la base : à lancer en tâche de fond.
-- La base n'est pas chiffrée (voir ARCHITECTURE.md).
+- La base n'est pas chiffrée (voir ARCHITECTURE.md). Les empreintes y sont sans clé : qui la lit peut y
+  chercher un fichier qu'il possède.
+- `X.sqlite.avant-migration` est l'ancienne base telle quelle, restes de suppressions compris, jusqu'à son
+  effacement.
 - Aucune source de temps externe : une horloge fausse dès la toute première écriture est crue,
   comme une confirmation donnée à tort.

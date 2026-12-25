@@ -4,10 +4,15 @@
 
 use crate::{ApiConfig, error::ApiError, extract::Auth};
 use arcmail_control::{Access, ControlError, SessionPort, Settings};
-use arcmail_core::TenantId;
-use arcmail_engine::{Engine, TenantHandle};
-use axum::body::{Body, Bytes};
+use arcmail_core::{MessageId, TenantId};
+use arcmail_engine::{Engine, ReadCost, TenantHandle};
+use axum::{
+    body::{Body, Bytes},
+    http::header,
+    response::{IntoResponse, Response},
+};
 use futures::StreamExt;
+use serde::Serialize;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -93,6 +98,49 @@ struct Refusals {
     known: HashMap<TenantId, (Instant, String)>,
 }
 
+/// Part minimale d'une réponse, en Kio : ce que sa lecture coûte à part son contenu.
+const MIN_DOWNLOAD_UNITS: u32 = 64;
+/// Ce qu'une page de mail peut ajouter à son message : voir `arcmail-render`.
+const MAX_PAGE_EXTRA: u64 = 32 << 20;
+
+/// Ce que pèse au plus une page de liste ou de recherche, voir `arcmail_meta::MAX_PAGE_BYTES` : elle
+/// existe deux fois, en valeurs puis en JSON.
+const PAGE_BYTES: u64 = 8 << 20;
+/// Une pièce dans la fiche d'un message : nom, type, empreinte.
+const CARD_PART: u64 = 1024;
+
+/// Ce qu'on tire d'un message, pour estimer la mémoire à réserver.
+#[derive(Clone, Copy)]
+pub(crate) enum Reading {
+    /// Au plus le message lui-même.
+    Bytes,
+    /// Sa fiche : ses en-têtes et la liste de ses pièces, sans leur contenu.
+    Card,
+    /// Sa page : le message, et le HTML qui en est tiré avec ses images.
+    Page,
+}
+
+impl Reading {
+    fn bytes(self, cost: ReadCost) -> u64 {
+        match self {
+            Self::Bytes => cost.raw_size,
+            Self::Card => {
+                let parts = cost.parts.saturating_mul(CARD_PART);
+                cost.raw_size.min(1 << 20).saturating_add(parts)
+            }
+            Self::Page => {
+                // Sans image désignée, la page ne grossit que par les échappements.
+                let extra = if cost.embeds {
+                    MAX_PAGE_EXTRA
+                } else {
+                    cost.raw_size.saturating_mul(7).min(MAX_PAGE_EXTRA)
+                };
+                cost.raw_size.saturating_add(extra)
+            }
+        }
+    }
+}
+
 /// Des places communes, dont chaque client ne peut prendre qu'une part.
 struct Pool {
     all: Arc<Semaphore>,
@@ -139,6 +187,25 @@ impl Pool {
         new
     }
 
+    /// Porte `slot` à `units` places sans attendre, pour du travail déjà fait : pas de place,
+    /// pas de résultat.
+    fn grow(&self, slot: &mut Slot, tenant: TenantId, units: u32) -> Result<(), ApiError> {
+        let held = u32::try_from(slot.all.num_permits()).unwrap_or(u32::MAX);
+        let Some(more) = units.min(self.share).checked_sub(held).filter(|&m| m > 0) else {
+            return Ok(());
+        };
+        let own = self.tenant(tenant).try_acquire_many_owned(more);
+        let all = Arc::clone(&self.all).try_acquire_many_owned(more);
+        match (own, all) {
+            (Ok(own), Ok(all)) => {
+                slot.tenant.merge(own);
+                slot.all.merge(all);
+                Ok(())
+            }
+            _ => Err(ApiError::busy()),
+        }
+    }
+
     /// `units` places, ramenées à la part du client si elles la dépassent.
     async fn take(&self, tenant: TenantId, units: u32, wait: Duration) -> Result<Slot, ApiError> {
         let units = units.clamp(1, self.share);
@@ -176,6 +243,11 @@ impl AsRef<[u8]> for Held {
     fn as_ref(&self) -> &[u8] {
         &self.data
     }
+}
+
+/// Du JSON déjà écrit.
+pub(crate) fn json_response(body: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 /// Dossier de travail d'un import, et la place qu'il occupe. Un ZIP y laisse jusqu'à un million de
@@ -468,23 +540,83 @@ impl AppState {
     }
 
     /// Comme [`Self::tenant`], pour un contenu gardé en mémoire jusqu'à son envoi : des clients qui
-    /// demandent sans lire ne doivent pas remplir la mémoire du serveur. Rend `T` et les octets.
+    /// demandent sans lire ne doivent pas remplir la mémoire du serveur. La place est réservée
+    /// d'après la taille du message, lue avant lui. Rend `T` et les octets.
     pub async fn load<T: Send + 'static>(
         &self,
         access: Access,
         tenant: TenantId,
+        message: MessageId,
+        kind: Reading,
         f: impl FnOnce(&TenantHandle, &Access) -> Result<(T, Vec<u8>), ApiError> + Send + 'static,
     ) -> Result<(T, Bytes), ApiError> {
-        let mut slot = self.download_slot(&access, tenant).await?;
+        if !access.can_view_tenant(tenant) {
+            return Err(ApiError::not_found());
+        }
+        // Hors de la part du client : une requête indexée ne doit pas attendre derrière ses
+        // recherches, puis de nouveau avec sa place en main.
+        let caller = access.clone();
+        let cost = self
+            .run(move |engine| {
+                let handle = engine.tenant(&caller, tenant)?;
+                Ok(handle.read_cost(&caller, message)?)
+            })
+            .await?;
+        let units = self.download_units(kind.bytes(cost));
+        let wait = self.0.config.queue_timeout;
+        let slot = self.0.downloads.take(tenant, units, wait).await?;
+        let app = self.clone();
         self.tenant(access, tenant, move |handle, access| {
             let (value, data) = f(handle, access)?;
-            slot.shrink(data.len().div_ceil(1024));
-            Ok((value, Bytes::from_owner(Held { data, _slot: slot })))
+            Ok((value, app.hold(slot, tenant, data)?))
         })
         .await
     }
 
-    /// Mémoire réservée pour lire le plus gros message : sa taille n'est connue qu'après.
+    /// Des octets qui gardent leur place jusqu'à leur envoi. La réponse peut dépasser l'estimation
+    /// (texte recodé, échappements) : le reste est réservé avant de la garder, sinon elle n'est pas
+    /// rendue.
+    fn hold(&self, mut slot: Slot, tenant: TenantId, data: Vec<u8>) -> Result<Bytes, ApiError> {
+        let needed = self.download_units(data.len() as u64);
+        self.0.downloads.grow(&mut slot, tenant, needed)?;
+        slot.shrink(data.len().div_ceil(1024));
+        Ok(Bytes::from_owner(Held { data, _slot: slot }))
+    }
+
+    /// Une page de liste ou de recherche, en JSON. Sa place est tenue jusqu'au dernier octet envoyé :
+    /// des listes demandées sans être lues ont rempli la mémoire du serveur.
+    pub async fn page<T: Serialize>(
+        &self,
+        access: Access,
+        tenant: TenantId,
+        f: impl FnOnce(&TenantHandle, &Access) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<Response, ApiError> {
+        if !access.can_view_tenant(tenant) {
+            return Err(ApiError::not_found());
+        }
+        let units = self.download_units(PAGE_BYTES);
+        let wait = self.0.config.queue_timeout;
+        let slot = self.0.downloads.take(tenant, units, wait).await?;
+        let app = self.clone();
+        let json = self
+            .tenant(access, tenant, move |handle, access| {
+                let page = f(handle, access)?;
+                let data = serde_json::to_vec(&page).map_err(ApiError::internal)?;
+                app.hold(slot, tenant, data)
+            })
+            .await?;
+        Ok(json_response(json))
+    }
+
+    /// Places (en Kio) d'une réponse de `bytes` octets. La moitié de la part du client au plus :
+    /// une réponse lue lentement n'arrête pas tout le client.
+    fn download_units(&self, bytes: u64) -> u32 {
+        let kib = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        kib.max(MIN_DOWNLOAD_UNITS)
+            .min(self.0.downloads.share.div_ceil(2))
+    }
+
+    /// Mémoire réservée pour préparer un fichier à partir du plus gros message.
     async fn download_slot(&self, access: &Access, tenant: TenantId) -> Result<Slot, ApiError> {
         if !access.can_view_tenant(tenant) {
             return Err(ApiError::not_found());
@@ -492,11 +624,9 @@ impl AppState {
         let largest = self
             .run(|engine| Ok(engine.control().settings()?.max_message_bytes))
             .await?;
-        let largest = u32::try_from(largest.div_ceil(1024)).unwrap_or(u32::MAX);
-        // La moitié de sa part au plus : une réponse lue lentement n'arrête pas tout le client.
-        let half = self.0.downloads.share.div_ceil(2);
         let wait = self.0.config.queue_timeout;
-        self.0.downloads.take(tenant, largest.min(half), wait).await
+        let units = self.download_units(largest);
+        self.0.downloads.take(tenant, units, wait).await
     }
 
     /// Comme [`Self::load`], pour ce qui peut dépasser de loin un message : `f` l'écrit dans un
@@ -548,7 +678,8 @@ impl AppState {
 mod tests {
     use super::*;
     use arcmail_control::MasterKeySource;
-    use arcmail_engine::EngineConfig;
+    use arcmail_core::{FolderPath, IncomingMessage, IngestOutcome, IngestSink, Origin};
+    use arcmail_engine::{AccountSettings, EngineConfig, NewArchive};
     use axum::http::StatusCode;
     use std::sync::mpsc;
 
@@ -628,6 +759,129 @@ mod tests {
         admin.run(|_| Ok(())).await.unwrap();
         let unknown = admin.authenticate("arc_faux".into()).await;
         assert_eq!(unknown.unwrap_err().status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Lire de petits messages ne réserve pas la place du plus gros : ils se lisent à plusieurs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn small_messages_are_read_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EngineConfig {
+            min_free_bytes: 0,
+            scheduler_tick: None,
+            ..Default::default()
+        };
+        let key = MasterKeySource::from_vars(dir.path(), |_| None);
+        let engine = Engine::open(dir.path(), key, config).unwrap();
+        let operator = Access::local_operator();
+        let tenant = engine.create_tenant(&operator, "A").unwrap();
+        // L'opérateur n'ouvre pas le courrier : il y faut un administrateur du client.
+        let control = engine.control();
+        let login = arcmail_control::NewUser {
+            login: "admin",
+            password: "essai-de-lecture-1",
+        };
+        let role = arcmail_control::Role::Admin;
+        control
+            .create_tenant_user(&operator, tenant, login, role, &[])
+            .unwrap();
+        let session = control
+            .login("admin", "essai-de-lecture-1", "127.0.0.1")
+            .unwrap();
+        let admin = control.authenticate(session.secret.expose()).unwrap();
+        let handle = engine.tenant(&admin, tenant).unwrap();
+        let settings = AccountSettings {
+            name: "a".into(),
+            address: "a@example.ch".into(),
+            server: None,
+        };
+        let account = handle.create_account(&admin, &settings, None).unwrap();
+        let archive = NewArchive {
+            name: "a".into(),
+            ..Default::default()
+        };
+        let archive = handle.create_archive(&admin, account, &archive).unwrap();
+        let incoming = IncomingMessage {
+            raw: b"Subject: un\r\n\r\ncorps\r\n".to_vec(),
+            origin: Origin::Import {
+                reference: "1".into(),
+            },
+            internal_date: None,
+            flags: Vec::new(),
+        };
+        let folder = FolderPath(vec!["INBOX".into()]);
+        let sink = handle.sink(&admin).unwrap();
+        let stored = sink
+            .ingest(archive, &folder, vec![incoming], Vec::new(), None)
+            .await
+            .unwrap();
+        let IngestOutcome::Stored(message) = stored[0] else {
+            panic!("message non archivé : {stored:?}");
+        };
+        let config = ApiConfig {
+            queue_timeout: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let app = AppState::new(engine, config).unwrap();
+
+        let (started, running) = mpsc::channel();
+        let mut held = Vec::new();
+        for _ in 0..6 {
+            let (hold, gate) = mpsc::channel::<()>();
+            held.push(hold);
+            let (app, access, started) = (app.clone(), admin.clone(), started.clone());
+            tokio::spawn(async move {
+                app.load(access, tenant, message, Reading::Bytes, move |_, _| {
+                    started.send(()).unwrap();
+                    let _ = gate.recv();
+                    Ok(((), Vec::new()))
+                })
+                .await
+            });
+        }
+        for n in 0..6 {
+            let entered = running.recv_timeout(Duration::from_secs(5));
+            assert!(entered.is_ok(), "lecture {n} en attente d'une place");
+        }
+        drop(held);
+    }
+
+    /// Des listes demandées sans être lues restaient en mémoire, sans compte.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unread_page_keeps_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EngineConfig {
+            min_free_bytes: 0,
+            scheduler_tick: None,
+            ..Default::default()
+        };
+        let key = MasterKeySource::from_vars(dir.path(), |_| None);
+        let engine = Engine::open(dir.path(), key, config).unwrap();
+        let operator = Access::local_operator();
+        let tenant = engine.create_tenant(&operator, "A").unwrap();
+        let config = ApiConfig {
+            max_download_bytes: 8 << 20,
+            queue_timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let app = AppState::new(engine, config).unwrap();
+        let page = |size: usize| {
+            let (app, access) = (app.clone(), operator.clone());
+            async move {
+                app.page(access, tenant, move |_, _| Ok("x".repeat(size)))
+                    .await
+            }
+        };
+        let first = page(1_500_000).await.unwrap();
+        let _second = page(1_500_000).await.unwrap();
+        let refused = page(10).await.unwrap_err();
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(first.headers()["content-type"], "application/json");
+        drop(first);
+        // Petite, elle ne garde que ce qu'elle pèse.
+        let mut small = Vec::new();
+        for _ in 0..5 {
+            small.push(page(10).await.unwrap());
+        }
     }
 
     #[tokio::test]

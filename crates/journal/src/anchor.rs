@@ -1,6 +1,6 @@
 //! Ancrage externe : sortir l'empreinte d'un sceau hors de portée de l'opérateur du serveur.
 
-use crate::{files, seal::Seal, tsp};
+use crate::{folder::Folder, seal::Seal, tsp};
 use std::path::PathBuf;
 
 /// Fichier de preuve conservé sous `anchors/<jour>.<ancre>.<extension>`.
@@ -19,6 +19,9 @@ pub trait Anchor: Send + Sync {
 /// Fonction fournie par l'appelant : envoie une requête `application/timestamp-query`
 /// et rend le corps de la réponse.
 pub type Transport = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Nom à donner à l'ancre RFC 3161 : `verify` sait alors qu'un jeton est attendu.
+pub const RFC3161: &str = "rfc3161";
 
 pub struct Rfc3161Anchor {
     name: String,
@@ -81,17 +84,17 @@ impl Anchor for ExportDirAnchor {
 
     fn anchor(&self, seal: &Seal, seal_bytes: &[u8]) -> Result<Vec<Receipt>, String> {
         // Un montage absent ne doit pas devenir un dossier local créé en silence.
-        if !self.dir.is_dir() {
-            return Err(format!("dossier externe absent : {}", self.dir.display()));
-        }
-        let dir = self.dir.join(seal.tenant.to_string());
+        let dir = Folder::open(&self.dir)
+            .map_err(|e| format!("dossier externe absent : {} : {e}", self.dir.display()))?;
+        let dir = dir.make(seal.tenant.to_string());
+        let dir = dir.map_err(|e| e.to_string())?;
         let name = crate::seal::file_name(seal.day);
-        match files::read_bounded(&dir.join(&name), crate::seal::MAX_SEAL) {
-            Ok(existing) if existing == seal_bytes => {}
-            Ok(_) => return Err("un sceau différent existe déjà dans le dossier externe".into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                files::write_atomic(&dir, &name, seal_bytes).map_err(|e| e.to_string())?;
+        match dir.read(&name, crate::seal::MAX_SEAL) {
+            Ok(Some(existing)) if existing == seal_bytes => {}
+            Ok(Some(_)) => {
+                return Err("un sceau différent existe déjà dans le dossier externe".into());
             }
+            Ok(None) => dir.write(&name, seal_bytes).map_err(|e| e.to_string())?,
             Err(e) => return Err(e.to_string()),
         }
         Ok(Vec::new())

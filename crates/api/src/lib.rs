@@ -6,7 +6,6 @@ mod dto;
 mod error;
 mod extract;
 mod files;
-mod limit;
 mod port;
 mod routes;
 mod site;
@@ -24,12 +23,7 @@ use axum::{
 use error::ApiError;
 use site::Site;
 use state::{AppState, SharedNetwork};
-use std::{
-    net::IpAddr,
-    path::Path,
-    sync::{Arc, PoisonError},
-    time::Duration,
-};
+use std::{net::IpAddr, path::Path, sync::PoisonError, time::Duration};
 use tokio_util::sync::CancellationToken;
 use tower_http::{
     catch_panic::CatchPanicLayer,
@@ -163,7 +157,6 @@ fn assemble(state: AppState, site: Option<Site>) -> Router {
     let router = router
         // Propres à un port : un jeton ou un quota pris sur l'un n'existe pas sur l'autre.
         .layer(Extension(routes::Tickets::default()))
-        .layer(Extension(Arc::<limit::Probes>::default()))
         .layer(CatchPanicLayer::custom(
             |_: Box<dyn std::any::Any + Send>| {
                 ApiError::internal("panique pendant une requête").into_response()

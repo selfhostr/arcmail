@@ -56,10 +56,14 @@ alertes de l'instance : elles se voient même si la tâche de fond est morte ou 
 
 **La clé maître n'est jamais dans la sauvegarde.** L'exporter (`export_master_key`) et la garder
 ailleurs, sur papier par exemple : sans elle, tout est illisible. Le manifeste donne son empreinte de
-contrôle. Après une rotation, garder l'ancienne clé tant que des sauvegardes d'avant existent.
+contrôle. Après une rotation (`arcmail key rotate`), garder l'ancienne clé tant que des sauvegardes d'avant
+existent, et en refaire une aussitôt.
 
 La sauvegarde contient les packs chiffrés, mais **les objets, adresses et noms de fichiers sont en
-clair** dans les bases : protéger le support. L'index et les textes extraits n'y sont pas, ils se
+clair** dans les bases : protéger le support. Les empreintes y sont **sans clé** : qui lit une sauvegarde
+peut confirmer qu'un fichier qu'il possède est archivé, et deviner le contenu d'une petite pièce en essayant
+les possibilités (un formulaire à une seule case, un code à quatre chiffres). Chiffrer le support l'empêche.
+L'index et les textes extraits n'y sont pas, ils se
 reconstruisent. Un pack scellé n'est copié qu'une fois, et une bonne copie n'est jamais remplacée
 par une autre version : celle-ci va dans la sauvegarde elle-même. Une sauvegarde interrompue
 n'apparaît pas et ne touche pas aux précédentes. Chaque nouvelle copie est relue comme le ferait une
@@ -71,20 +75,74 @@ ancienne ne se lit plus. Une archive ou un client supprimé quitte les sauvegard
 numéro d'ordre (`number`) : il dit laquelle est la plus récente, quoi que disent les dates. Un client
 qui ne s'ouvre pas n'arrête pas les autres : voir [Client refusé](#client-refusé).
 
+**Un dossier qui n'est plus ce qu'il était.** L'instance retient où elle a déjà sauvegardé, et le marqueur du
+dossier (`arcmail-backup.json`) dit quelle copie de l'instance y écrit. Rien ne s'y écrit, et l'alerte
+`BackupHeld` remplace les autres, dans trois cas : il a déjà servi et il est vide (support non monté) ;
+l'instance vient d'être restaurée, et l'originale s'en sert peut-être encore ; une instance restaurée l'a
+repris. Remonter le support suffit, la sauvegarde suivante repart seule. Sinon un administrateur de
+l'instance le dit (`resume_backups`, « Décider » dans l'écran Serveur, `arcmail backup resume`), et c'est au
+journal de chaque client ; choisir un autre dossier marche aussi. Un dossier vide n'est jamais la preuve
+qu'un client refusé n'a aucune copie : avant la reprise son abandon est refusé, après elle la phrase à
+confirmer le rappelle, comme tout autre dossier où l'instance a sauvegardé. Le nettoyage de la boîte ne se
+fie qu'à une sauvegarde qu'il retrouve et relit.
+
+**Les copies s'usent aussi.** Chaque nuit une part des copies partagées est relue en entier et comparée à
+son empreinte, de sorte que toutes le soient au moins une fois par `scrub.period_days` ; une copie où un
+message tiré au hasard ne se relit pas l'est aussitôt. Une copie fausse, coupée ou absente est refaite
+depuis l'original, relu lui aussi : jamais une mauvaise copie n'en remplace une autre. C'est dit dans le
+rapport (`packs_checked`, `packs_repaired`), dans `backup-copies.json` et dans l'écran Serveur, comme les
+copies que l'original ne permet plus de refaire. Au premier passage d'une version qui le fait, le tour
+commence par une part ordinaire. Le support est à changer si cela se répète. Les fichiers propres à chaque
+sauvegarde gardée (bases, journaux, packs encore ouverts) sont relus au même rythme. Rien ne permet de les
+refaire : la sauvegarde touchée est nommée, avec ses fichiers, jusqu'à ce qu'elle expire
+(`snapshots_damaged`, `BackupFailed`, écran Serveur).
+
 Pour restaurer :
 
 1. `list_backups(dossier)`, puis `verify_backup(dossier, date, clé)` : tout est relu et comparé.
-   Sans date, celle du plus grand numéro ; si la plus récente est illisible, il faut en nommer une
-   autre. `warnings` dit si une date contredit l'ordre : l'horloge s'est trompée un jour.
+   Sans date, celle du plus grand numéro ; si la plus récente est illisible (manifeste ou sceau abîmé), rien
+   n'est restauré et il faut en nommer une autre (`BackupUnusable` dit laquelle, `--snapshot` la choisit) :
+   accepter un dégât n'y change rien. `warnings` dit si une date contredit l'ordre : l'horloge s'est trompée
+   un jour.
 2. `restore_backup(dossier, date, dossier vide, clé)` : copie, puis contrôle complet du résultat.
    En cas d'erreur, le dossier refuse de s'ouvrir ; recommencer dans un autre.
 3. Fournir la clé maître à l'instance (`ARCMAIL_MASTER_KEY_FILE` ou `master.key`), puis démarrer.
    Les messages sont lisibles aussitôt, la recherche se complète en fond.
+4. Les sauvegardes attendent : l'originale arrêtée pour de bon, reprendre le dossier (`BackupHeld`,
+   ci-dessus). Une autre copie de l'instance qui tournerait encore ne pourra alors plus y écrire, sauf une
+   0.1.0, qui ne connaît pas ce marqueur : l'éteindre d'abord. Ses sauvegardes passeraient sinon pour les
+   plus récentes de l'instance restaurée.
+
+**Le verdict** (`verdict.rs`) se décide à un seul endroit, pour une sauvegarde faite, contrôlée ou restaurée,
+et la ligne de commande, l'API et l'interface montrent le même. « Fidèle » (sortie 0) veut dire que rien ne
+manque par rapport à la dernière sauvegarde. « INCOMPLÈTE » (7) nomme ce qui manque : client absent ou repris
+d'une copie plus ancienne, dégât accepté, journal compris, sauvegarde qui n'est pas la dernière, avec l'écart
+entre les deux et le nombre de messages que l'autre a en plus. « NON CONFORME » (1) : un dégât que personne
+n'a accepté. Ce que l'original avait déjà perdu avant la sauvegarde est dit à côté, sans changer le verdict.
+
+**Sauvegarde abîmée.** Un pack modifié ou absent fait refuser la restauration. `accept_damage`
+(`--accept-damage`, aussi pour un seul client) remet tout ce qui est sain : chaque pack abîmé est repris tel
+qu'il se lit, un secteur refusé par le disque devient des zéros, et chaque contenu garde son empreinte, donc
+rien de faux n'est rendu pour vrai. Les messages touchés sont nommés dans la sortie, listés en entier dans
+`tenants/<client>/maintenance/restored-damage.json`, comptés au journal, et une alerte les redit à chaque
+ouverture. Jamais accepté : un manifeste ou une base de client modifiés, dont rien ne dirait ce qu'on y a
+changé. Ce client manque alors, les autres reviennent, et `earlier_copies` reprend sa copie d'avant. Une base
+de contrôle abîmée est remplacée par celle de la sauvegarde la plus proche, utilisateurs et droits compris.
 
 Un dégât que l'original avait déjà est signalé à part (`known_problems`) et n'empêche pas de
 restaurer le reste. Un client absent de la sauvegarde est nommé (`missing`), et l'instance restaurée
 le refuse. `restore_backup_with` avec `earlier_copies` reprend sa dernière bonne copie d'avant, et dit
 laquelle (`earlier`) : le courrier arrivé depuis y manque.
+
+**Les accès de ce jour-là reviennent aussi** : utilisateurs retirés ou désactivés depuis, anciens mots de
+passe et anciens droits, codes de secours déjà consommés. La restauration ferme toutes les sessions, efface
+les connexions à moitié faites et **suspend tous les jetons d'API**. La sortie liste qui peut se connecter et
+les jetons suspendus ; l'écran Serveur le garde « À traiter » (alerte `AccessRestored`) jusqu'à ce qu'un
+administrateur de l'instance ait retiré qui n'a plus à y être, puis dit quels jetons garder : les autres sont
+révoqués, et tout est au journal. En ligne de commande : `arcmail backup access`, puis
+`backup access --settle [--keep <jeton>]`. D'ici là, qui a été retiré depuis la sauvegarde peut se connecter
+avec son mot de passe : le faire avant de rouvrir l'accès au serveur. Restaurer un seul client ne touche pas
+aux accès.
 
 **Restaurer fait réapparaître ce qui a été supprimé depuis la sauvegarde** : archives, comptes,
 clients. Rien ne le dit dans l'instance restaurée, dont le journal s'arrête aussi à cette date. Les
@@ -226,7 +284,12 @@ première entrée cite son empreinte et ses anomalies. `verify_journal` le rappe
 
 ## Limites
 
+- Un manifeste de plus de 64 Mio, ou une liste de plus de 500 000 entrées (10 000 clients), est refusé à
+  l'écriture comme à la lecture : il se lit avant que son sceau soit vérifié.
 - Un pack recompressé avant le retrait du dictionnaire se lit toujours. Il garde le sien, et les
   fragments de messages qu'il contient, jusqu'à la prochaine recompression, qui le réécrit sans.
 - Un arrêt attend la fin du pack en cours de réécriture ; un arrêt forcé est sans danger.
 - Le débit se règle entre deux packs, pas pendant.
+- Un partage réseau figé ne bloque que la sauvegarde en cours : l'état du serveur et ses alertes lui
+  laissent deux secondes, puis disent qu'il ne répond plus (`BackupSilent`). La sauvegarde reprend quand il
+  revient ; d'ici là, un arrêt du serveur peut aller au bout de son délai, sans danger.

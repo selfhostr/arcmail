@@ -8,12 +8,15 @@ import type { Item, Target, useAttention } from '../../attention.ts';
 import { dateTime } from '../../format.ts';
 import { notify } from '../tenants/api.ts';
 import { RulesDialog } from '../tenants/dialogs.tsx';
+import { AccessDialog } from './AccessDialog.tsx';
 import { ClockDialog } from './ClockDialog.tsx';
+import { ResumeDialog } from './ResumeDialog.tsx';
 import css from './Server.module.css';
 import { t } from './strings.ts';
 
 type Detail = Extract<Target, { kind: 'detail' }>;
-type Asked = { clock: string | null } | { rules: Tenant } | { detail: Detail };
+type Asked =
+  { clock: string | null } | { rules: Tenant } | { detail: Detail } | { resume: true } | { access: true };
 
 export function Todo({ attention }: { attention: ReturnType<typeof useAttention> }) {
   const navigate = useNavigate();
@@ -27,6 +30,8 @@ export function Todo({ attention }: { attention: ReturnType<typeof useAttention>
       void navigate({ to: target.to, search: target.search ?? {} } as never);
     } else if (target.kind === 'clock') setAsked({ clock: target.tenant });
     else if (target.kind === 'rules') setAsked({ rules: target.tenant });
+    else if (target.kind === 'access') setAsked({ access: true });
+    else if (target.kind === 'resume') setAsked({ resume: true });
     else if (target.kind === 'detail') setAsked({ detail: target });
     else {
       try {
@@ -103,6 +108,8 @@ export function Todo({ attention }: { attention: ReturnType<typeof useAttention>
         </Window>
       )}
       {asked && 'clock' in asked && <ClockDialog tenant={asked.clock} onClose={() => setAsked(null)} />}
+      {asked && 'access' in asked && <AccessDialog onClose={() => setAsked(null)} />}
+      {asked && 'resume' in asked && <ResumeDialog onClose={() => setAsked(null)} />}
       {asked && 'rules' in asked && (
         <RulesDialog
           tenant={asked.rules}

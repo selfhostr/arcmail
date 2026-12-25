@@ -65,6 +65,13 @@ pub enum AccessKind {
     Search,
 }
 
+/// Preuve d'un ancrage : son fichier et l'empreinte BLAKE3 de ses octets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorReceipt {
+    pub file: String,
+    pub digest: BlobHash,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum KnownEvent {
@@ -168,9 +175,12 @@ pub enum KnownEvent {
         day: jiff::civil::Date,
         digest: BlobHash,
     },
+    /// `receipts` : preuves rangées sous `anchors/`. Absent, une version d'avant ne les nommait pas.
     Anchored {
         day: jiff::civil::Date,
         anchor: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        receipts: Vec<AnchorReceipt>,
     },
     PartialLineQuarantined {
         file: String,

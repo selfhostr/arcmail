@@ -5,14 +5,15 @@ use crate::{
     dto,
     error::{ApiError, ErrorBody},
     extract::{ApiJson, ApiPath, Auth},
-    routes::maintenance::TaskView,
+    routes::{maintenance::TaskView, users::RoleName},
     state::AppState,
 };
-use arcmail_control::Access;
+use arcmail_control::{Access, RestoredAccess, TokenId};
 use arcmail_core::TenantId;
-use arcmail_engine::{AbandonedTenant, Engine, EngineError, list_backups};
+use arcmail_engine::{AbandonedTenant, BackupCopies, BackupHold, Engine, EngineError, Verdict};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     fs,
     io::{self, Write},
@@ -28,6 +29,8 @@ pub(super) fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(abandon_tenant))
         .routes(routes!(abandoned_tenants))
         .routes(routes!(last_restore))
+        .routes(routes!(restored_access))
+        .routes(routes!(settle_restored_access))
 }
 
 /// Sans le délai des autres requêtes : le rapport d'une restauration ne se relit nulle part.
@@ -98,6 +101,13 @@ fn explain(app: &AppState, e: EngineError) -> ApiError {
             tracing::error!(%detail, "sauvegarde");
             let message = app.scrub(&detail);
             ApiError::new(StatusCode::CONFLICT, "backup_failed", message)
+        }
+        // Accepter un dégât n'y changerait rien : un autre code, pour ne pas le proposer.
+        EngineError::BackupUnusable { ref other, .. } => {
+            tracing::error!(error = %e, "sauvegarde");
+            let message = app.scrub(&e.to_string());
+            ApiError::new(StatusCode::CONFLICT, "backup_unusable", message)
+                .details(json!({ "other": other }))
         }
         other => other.into(),
     }
@@ -243,6 +253,32 @@ async fn abandoned_tenants(
 pub(crate) struct RestoreInput {
     /// Une sauvegarde par son nom. Sans lui, la plus récente qui contient le client.
     snapshot: Option<String>,
+    /// Remettre tout ce qui est sain malgré un pack abîmé dans la sauvegarde. Sans lui, un dégât la fait
+    /// refuser.
+    #[serde(default)]
+    accept_damage: bool,
+}
+
+/// Le même que celui de la ligne de commande.
+#[derive(Serialize, Deserialize, ToSchema)]
+#[schema(as = BackupVerdict)]
+pub(crate) struct VerdictView {
+    /// `faithful` : rien ne manque par rapport à la dernière sauvegarde. `incomplete`. `damaged`.
+    #[schema(example = "faithful")]
+    outcome: String,
+    label: String,
+    /// Ce qui manque, ou ne va pas.
+    reasons: Vec<String>,
+}
+
+impl VerdictView {
+    pub(crate) fn new(app: &AppState, verdict: Verdict) -> Self {
+        Self {
+            outcome: dto::code(&verdict.outcome),
+            label: verdict.label,
+            reasons: verdict.reasons.iter().map(|r| app.scrub(r)).collect(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -256,6 +292,9 @@ pub(crate) struct RestoreView {
     created_at: String,
     messages: u64,
     packs: u64,
+    /// Absent d'un rapport gardé par une version d'avant.
+    #[serde(default)]
+    verdict: Option<VerdictView>,
     /// Dégâts que la copie avait déjà, ou qu'elle n'a pas rendus.
     problems: Vec<String>,
     damaged_message_count: u64,
@@ -288,12 +327,16 @@ async fn restore_tenant(
                 "aucun dossier de sauvegarde dans les réglages",
             ));
         };
-        let done = engine.restore_tenant(access, tenant, &source, body.snapshot.as_deref());
+        let snapshot = body.snapshot.as_deref();
+        let accept = body.accept_damage;
+        let done = engine.restore_tenant_accepting(access, tenant, &source, snapshot, accept);
         view.forget_refusal(tenant);
         let done = done.map_err(|e| explain(&view, e))?;
+        let verdict = VerdictView::new(&view, done.verdict());
         let scrubbed = |list: Vec<String>| list.iter().map(|s| view.scrub(s)).collect::<Vec<_>>();
         let mut problems = scrubbed(done.check.problems);
         problems.extend(scrubbed(done.check.known_problems));
+        problems.extend(scrubbed(done.check.accepted_problems));
         let report = RestoreView {
             restored_at: jiff::Timestamp::now().to_string(),
             tenant: done.tenant.to_string(),
@@ -301,6 +344,7 @@ async fn restore_tenant(
             created_at: dto::iso(done.created_at),
             messages: done.check.messages,
             packs: done.check.packs,
+            verdict: Some(verdict),
             problems,
             damaged_message_count: done.check.damaged_message_count,
             set_aside: done.set_aside.map(|p| view.scrub(&p.to_string_lossy())),
@@ -352,31 +396,88 @@ pub(crate) struct BackupView {
     pub task: TaskView,
     /// Clients dont la dernière sauvegarde du dossier réglé ne contient rien.
     pub missing: Vec<MissingFromBackup>,
+    pub copies: CopiesView,
+    /// Rien n'est sauvegardé avant `POST /backup/resume`.
+    pub held: Option<HeldView>,
 }
 
-/// Lu dans les manifestes du dossier réglé. Un dossier illisible se voit dans l'état de la tâche et
-/// les alertes.
+#[derive(Serialize, ToSchema)]
+#[schema(as = BackupHeld)]
+pub(crate) struct HeldView {
+    /// `emptied` : le dossier a déjà servi et il est vide. `restored` : l'instance vient d'une restauration,
+    /// l'originale s'en sert peut-être encore. `taken` : une instance restaurée l'a repris.
+    #[schema(example = "emptied")]
+    reason: String,
+    destination: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[schema(as = BackupResume)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ResumeInput {
+    /// Le dossier réglé, tel qu'il a été montré.
+    pub destination: String,
+}
+
+pub(crate) fn held(
+    engine: &Engine,
+    access: &Access,
+    hold: Option<BackupHold>,
+) -> Result<Option<HeldView>, ApiError> {
+    let destination = engine.maintenance_settings(access)?.backup.destination;
+    let both = hold.zip(destination);
+    Ok(both.map(|(hold, destination)| HeldView {
+        reason: dto::code(&hold),
+        destination: destination.display().to_string(),
+    }))
+}
+
+/// Les copies de packs, partagées par toutes les sauvegardes du dossier réglé et relues par roulement.
+#[derive(Serialize, ToSchema)]
+#[schema(as = BackupCopies)]
+pub(crate) struct CopiesView {
+    /// Copies relues au moins une fois.
+    checked: u64,
+    /// La plus ancienne relecture.
+    #[schema(format = DateTime)]
+    oldest_check: Option<String>,
+    /// Copies trouvées abîmées sur le support, puis refaites depuis l'original.
+    repaired: u64,
+    #[schema(format = DateTime)]
+    last_repair: Option<String>,
+    /// Copies abîmées que l'original ne permet pas de refaire.
+    damaged: u64,
+    /// Sauvegardes gardées dont un fichier propre (base, journal, pack encore ouvert) s'est abîmé. Rien ne
+    /// les refait.
+    damaged_snapshots: Vec<String>,
+}
+
+impl From<&BackupCopies> for CopiesView {
+    fn from(c: &BackupCopies) -> Self {
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        Self {
+            checked: c.checked,
+            oldest_check: c.oldest_check.map(dto::iso),
+            repaired: count(c.repaired.len()),
+            last_repair: c.repaired.last().map(|r| dto::iso(r.at)),
+            damaged: count(c.damaged.len()),
+            damaged_snapshots: c.damaged_snapshots.clone(),
+        }
+    }
+}
+
+/// Tel que la dernière sauvegarde l'a laissé : le dossier n'est pas lu, c'est peut-être un partage qui ne
+/// répond plus.
 pub(crate) fn missing_from_backup(
     engine: &Engine,
     access: &Access,
+    missing: &[TenantId],
 ) -> Result<Vec<MissingFromBackup>, ApiError> {
-    let Some(destination) = engine.maintenance_settings(access)?.backup.destination else {
-        return Ok(Vec::new());
-    };
-    let snapshots = list_backups(access, &destination).unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "sauvegardes illisibles");
-        Vec::new()
-    });
-    let latest = snapshots
-        .into_iter()
-        .filter(|s| s.problem.is_none())
-        .max_by_key(|s| s.number);
-    let missing = latest.map(|s| s.missing).unwrap_or_default();
     let tenants = engine.control().list_tenants(access)?;
     Ok(missing
-        .into_iter()
+        .iter()
         .filter_map(|id| {
-            let found = tenants.iter().find(|t| t.id == id)?;
+            let found = tenants.iter().find(|t| t.id == *id)?;
             // Supprimé depuis : il ne manque plus à personne.
             found.deleted_at.is_none().then(|| MissingFromBackup {
                 tenant: id.to_string(),
@@ -384,4 +485,121 @@ pub(crate) fn missing_from_backup(
             })
         })
         .collect())
+}
+
+#[derive(Serialize, ToSchema)]
+#[schema(as = RestoredAccess)]
+pub(crate) struct AccessView {
+    /// Mots de passe, droits et utilisateurs sont ceux de cette date.
+    #[schema(format = DateTime)]
+    backed_up_at: String,
+    #[schema(format = DateTime)]
+    restored_at: String,
+    /// Ceux qui peuvent se connecter.
+    users: Vec<AccessUser>,
+    /// Refusés jusqu'à `POST /restored-access`.
+    tokens: Vec<AccessToken>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[schema(as = RestoredUser)]
+struct AccessUser {
+    id: String,
+    login: String,
+    instance_admin: bool,
+    /// Noms des clients où il a un rôle.
+    tenants: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[schema(as = RestoredToken)]
+struct AccessToken {
+    id: String,
+    name: String,
+    role: RoleName,
+    tenant: String,
+    tenant_name: String,
+    #[schema(format = DateTime)]
+    last_used_at: Option<String>,
+}
+
+impl From<RestoredAccess> for AccessView {
+    fn from(a: RestoredAccess) -> Self {
+        let users = a.users.into_iter().map(|u| AccessUser {
+            id: u.id.to_string(),
+            login: u.login,
+            instance_admin: u.instance_admin,
+            tenants: u.tenants,
+        });
+        let tokens = a.tokens.into_iter().map(|t| AccessToken {
+            id: t.id.to_string(),
+            name: t.name,
+            role: t.role.into(),
+            tenant: t.tenant.to_string(),
+            tenant_name: t.tenant_name,
+            last_used_at: t.last_used_at.map(dto::iso),
+        });
+        Self {
+            backed_up_at: dto::iso(a.backed_up_at),
+            restored_at: dto::iso(a.restored_at),
+            users: users.collect(),
+            tokens: tokens.collect(),
+        }
+    }
+}
+
+/// Les accès qu'une restauration complète a ramenés, tant que personne ne les a relus. `null` sinon.
+#[utoipa::path(get, path = "/restored-access", tag = "users",
+    responses((status = 200, body = Option<AccessView>), (status = "default", body = ErrorBody)))]
+async fn restored_access(
+    State(app): State<AppState>,
+    auth: Auth,
+) -> Result<Json<Option<AccessView>>, ApiError> {
+    app.run(move |engine| {
+        let found = engine.control().restored_access(&auth.access)?;
+        Ok(Json(found.map(Into::into)))
+    })
+    .await
+}
+
+#[derive(Deserialize, ToSchema)]
+#[schema(as = RestoredAccessInput)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AccessInput {
+    /// Jetons à remettre en service. Les autres jetons suspendus sont révoqués.
+    keep: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[schema(as = SettledAccess)]
+pub(crate) struct SettledView {
+    kept: u64,
+    revoked: u64,
+}
+
+/// L'administrateur a relu utilisateurs et jetons. Retirer un utilisateur se fait par les routes habituelles.
+#[utoipa::path(post, path = "/restored-access", tag = "users", request_body = AccessInput,
+    responses((status = 200, body = SettledView), (status = "default", body = ErrorBody)))]
+async fn settle_restored_access(
+    State(app): State<AppState>,
+    auth: Auth,
+    ApiJson(body): ApiJson<AccessInput>,
+) -> Result<Json<SettledView>, ApiError> {
+    app.run(move |engine| {
+        let keep = body.keep.iter().map(|id| id.parse::<TokenId>());
+        let keep: Vec<_> = keep
+            .collect::<Result<_, _>>()
+            .map_err(|_| ApiError::invalid("identifiant de jeton"))?;
+        let settled = engine
+            .control()
+            .settle_restored_access(&auth.access, &keep)?;
+        if let Err(e) = engine.deliver_security_events() {
+            tracing::warn!(error = %e, "relecture des accès pas encore journalisée");
+        }
+        Ok(Json(SettledView {
+            kept: settled.kept,
+            revoked: settled.revoked,
+        }))
+    })
+    .await
 }

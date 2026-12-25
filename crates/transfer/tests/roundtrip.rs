@@ -252,3 +252,88 @@ proptest! {
         }
     }
 }
+
+/// Tous les fichiers d'un export, sans le manifeste dont l'ordre des lignes n'importe pas.
+fn files(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut all = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            if path.is_dir() {
+                all.push((name + "/", Vec::new()));
+                pending.push(path);
+            } else if name != MANIFEST_NAME {
+                all.push((name, fs::read(path).unwrap()));
+            }
+        }
+    }
+    all.sort();
+    all
+}
+
+fn unzip(zip: &Path, target: &Path) {
+    let file = fs::File::open(zip).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    archive.extract(target).unwrap();
+}
+
+#[test]
+fn a_zip_holds_what_the_tree_holds() {
+    let mut messages = hostile_folders();
+    // Plusieurs par dossier, à la suite : ce que demande `grouped`.
+    messages = messages
+        .into_iter()
+        .flat_map(|m| [m.clone(), m.clone()])
+        .collect();
+    messages[0].flags = vec!["\\Seen".into(), "$Mot".into()];
+    let layouts: [(ZipLayout, Exporter); 4] = [
+        (ZipLayout::Eml, |p, m| export_eml_tree(p, m)),
+        (ZipLayout::Maildir, |p, m| export_maildir(p, m)),
+        (ZipLayout::Mbox { grouped: true }, |p, m| export_mbox(p, m)),
+        (ZipLayout::Mbox { grouped: false }, |p, m| export_mbox(p, m)),
+    ];
+    for (layout, tree) in layouts {
+        let dir = tempfile::tempdir().unwrap();
+        let [plain, zip, open] = ["arbre", "export.zip", "ouvert"].map(|n| dir.path().join(n));
+        let input = || {
+            let mut all: Vec<_> = messages.iter().cloned().map(Ok).collect();
+            all.push(Err("pack illisible".to_owned()));
+            all
+        };
+        tree(&plain, input()).unwrap();
+        let report = export_zip(&zip, layout, input(), &CancelFlag::default()).unwrap();
+        assert_eq!(report.messages, messages.len() as u64, "{layout:?}");
+        assert_eq!(report.failures.len(), 1);
+        unzip(&zip, &open);
+        assert_eq!(files(&open), files(&plain), "{layout:?}");
+        let verified = verify_manifest(&open).unwrap();
+        assert_eq!(
+            verified.problems,
+            verify_manifest(&plain).unwrap().problems,
+            "{layout:?}"
+        );
+        // Rien n'est resté à côté du ZIP.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "{layout:?}");
+    }
+}
+
+#[test]
+fn an_interrupted_zip_is_not_a_zip() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("export.zip");
+    // Un dossier qui revient alors qu'il était annoncé d'un seul tenant.
+    let mixed = ["A", "B", "A"].map(|f| Ok(message(&[f], b"Subject: s\n\nx\n")));
+    let layout = ZipLayout::Mbox { grouped: true };
+    assert!(export_zip(&zip, layout, mixed, &CancelFlag::default()).is_err());
+    assert!(
+        !zip.exists(),
+        "un ZIP auquel il manque des messages est resté"
+    );
+}

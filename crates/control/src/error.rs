@@ -40,6 +40,17 @@ pub enum ControlError {
     ControlDatabaseLost(PathBuf),
     #[error("cette opération demande une clé maître gérée dans un fichier par Arcmail")]
     ExternalMasterKey,
+    #[error(
+        "clé maître inchangée : {path} ne peut pas être remplacé ({why}), sans doute parce que ce fichier \
+         est monté seul dans le conteneur. Retirer ce montage, donner le fichier sous un autre chemin par \
+         ARCMAIL_MASTER_KEY_FILE, puis relancer avec --new-key-file"
+    )]
+    KeyFileNotReplaceable { path: PathBuf, why: String },
+    #[error(
+        "clé maître inchangée : il faut {needed} octets libres sur le disque des données pour réécrire \
+         la base de contrôle, il en reste {free}. Libérer de la place, puis relancer"
+    )]
+    NoRoomToRotate { free: u64, needed: u64 },
     #[error("aléa du système indisponible")]
     Random,
     #[error("déchiffrement impossible : donnée altérée, ou chiffrée pour un autre client ou objet")]

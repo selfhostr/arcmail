@@ -13,6 +13,8 @@ Un index Tantivy par client, dans son dossier `index/`. Il est reconstructible e
 
 Format : fichiers Tantivy 0.27, plus la charge du commit `arcmail;v=1;marker=N`.
 
+- **Bornes d'une requête** : 4 Kio, 64 clauses et 128 mots, après retrait des répétitions.
+
 ## Limites
 
 - Non chiffré : mots, adresses et noms sont lisibles sur le disque.

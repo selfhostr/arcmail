@@ -11,6 +11,7 @@ use crate::{
     engine::Shared,
     events,
     manage::require,
+    probes::Probe,
     redact::for_caller,
     tenant::{Chore, Tenant, TenantHandle},
 };
@@ -19,6 +20,7 @@ use arcmail_core::{AccountId, FolderPath, TenantId, Timestamp};
 use arcmail_imap::CancelToken;
 use arcmail_meta::{ArchiveState, CleanupPolicy, CleanupRules, CleanupRun, ClockStatus};
 pub(crate) use pass::Rejected;
+pub(crate) use proof::Checked;
 use rules::KeptReason;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,7 +31,7 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
 use uuid::Uuid;
 
@@ -56,6 +58,10 @@ pub struct CleanupTuning {
     pub retry_delay: Duration,
     /// À l'arrêt, le temps laissé à un lot pour retirer ses drapeaux.
     pub grace: Duration,
+    /// Au-delà, un passage rend sa place : le reste attend le suivant.
+    pub max_duration: Duration,
+    /// Taille des bases d'une sauvegarde relues à chaque passage. Plus grosses, une fois par sauvegarde.
+    pub reread_bytes: u64,
 }
 
 impl Default for CleanupTuning {
@@ -67,6 +73,9 @@ impl Default for CleanupTuning {
             io_timeout: Duration::from_secs(60),
             retry_delay: Duration::from_secs(5),
             grace: Duration::from_secs(10),
+            max_duration: Duration::from_secs(1800),
+            // Moins d'une seconde.
+            reread_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -76,6 +85,8 @@ impl Default for CleanupTuning {
 pub enum CleanupFailureKind {
     /// Identifiants refusés.
     Auth,
+    /// Adresse du serveur fermée par l'instance.
+    Address,
     Connection,
     /// Le serveur ne sait pas supprimer des messages précis.
     NoUidPlus,
@@ -269,6 +280,9 @@ type Key = (TenantId, AccountId);
 pub(crate) struct CleanupManager {
     works: Mutex<Works>,
     places: Arc<Semaphore>,
+    /// Une place au plus par client, quand il y en a plusieurs. Seulement ceux qui en ont ou en
+    /// attendent une.
+    shares: Mutex<HashMap<TenantId, Arc<Semaphore>>>,
 }
 
 #[derive(Default)]
@@ -282,6 +296,7 @@ impl Default for CleanupManager {
         Self {
             works: Mutex::default(),
             places: Arc::new(Semaphore::new(PLACES)),
+            shares: Mutex::default(),
         }
     }
 }
@@ -321,6 +336,23 @@ impl CleanupManager {
             key,
             work,
         })
+    }
+
+    /// Attend son tour : d'abord parmi les siens, pour ne rien occuper de commun en attendant.
+    async fn place(shared: &Shared, tenant: TenantId) -> [Option<OwnedSemaphorePermit>; 2] {
+        let own = shared.has_several_tenants().then(|| {
+            let mut shares = lock(&shared.cleanups.shares);
+            shares.retain(|_, s| Arc::strong_count(s) > 1);
+            let one = || Arc::new(Semaphore::new(1));
+            Arc::clone(shares.entry(tenant).or_insert_with(one))
+        });
+        // Ces sémaphores ne sont jamais fermés.
+        let own = match own {
+            Some(share) => share.acquire_owned().await.ok(),
+            None => None,
+        };
+        let common = Arc::clone(&shared.cleanups.places).acquire_owned().await;
+        [own, common.ok()]
     }
 
     fn passing(&self, key: Key) -> bool {
@@ -439,13 +471,13 @@ impl Tenant {
     fn start_pass(self: &Arc<Self>, account: AccountId) -> Result<CleanupTicket> {
         let runtime = runtime()?;
         let busy = CleanupManager::begin(&self.shared, (self.id, account), true)?;
+        self.recall_proof(account)?;
+        let probe = self.probes.begin(account)?;
         let ticket = CleanupTicket(busy.work.done.subscribe());
         let tenant = Arc::clone(self);
         runtime.spawn(async move {
-            let places = Arc::clone(&busy.shared.cleanups.places);
-            // Le sémaphore n'est jamais fermé.
-            let _place = places.acquire_owned().await;
-            pass::run(tenant, account, Arc::clone(&busy.work)).await;
+            let _place = CleanupManager::place(&busy.shared, tenant.id).await;
+            pass::run(tenant, account, Arc::clone(&busy.work), probe).await;
         });
         Ok(ticket)
     }
@@ -484,7 +516,7 @@ impl Tenant {
                 continue;
             }
             match self.start_pass(account) {
-                Ok(_) | Err(EngineError::CleanupRunning) => {}
+                Ok(_) | Err(EngineError::CleanupRunning | EngineError::TooManyTries { .. }) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -566,6 +598,7 @@ async fn preview(
     account: AccountId,
     rules: &CleanupRules,
     work: &Work,
+    probe: Option<Probe>,
 ) -> Result<CleanupPreview, pass::Halt> {
     let start = move |t: &Tenant| {
         let backup = proof::verified_backup(t)?.ok().map(|b| b.snapshot);
@@ -573,6 +606,9 @@ async fn preview(
     };
     let (backup, config) = pass::blocking(tenant, start).await?;
     let mut session = pass::connect(&config, work).await?;
+    if let Some(probe) = probe {
+        probe.succeeded();
+    }
     let stop = &work.soft;
     let sorted = pass::sort(
         tenant,
@@ -685,13 +721,15 @@ impl TenantHandle {
         }
         let runtime = runtime()?;
         let busy = CleanupManager::begin(&tenant.shared, (tenant.id, account), false)?;
+        tenant.recall_proof(account)?;
+        let probe = tenant.probes.begin(account)?;
         let ticket = CleanupTicket(busy.work.done.subscribe());
         let waiting = CleanupPreview::empty(&rules, tenant.now());
         let id = waiting.id;
         lock(&tenant.previews).insert(account, waiting);
         let tenant = Arc::clone(tenant);
         runtime.spawn(async move {
-            let end = preview(&tenant, account, &rules, &busy.work).await;
+            let end = preview(&tenant, account, &rules, &busy.work, probe).await;
             let result = end.unwrap_or_else(|halt| CleanupPreview {
                 state: PreviewState::Failed,
                 failure: match halt {

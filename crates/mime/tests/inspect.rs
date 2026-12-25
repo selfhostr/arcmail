@@ -220,3 +220,87 @@ fn broken_messages_stay_readable() {
     let mbox = b"From a@b Mon Dec 21 2026\nSubject: s\n\n";
     assert_eq!(inspect(mbox).subject, "s");
 }
+
+/// Un seul mail aux destinataires sans nombre a fait tomber un serveur : la mémoire d'analyse, la base
+/// et la lecture du dossier en dépendent.
+#[test]
+fn recipients_without_number_are_capped() {
+    let field = format!("To: {}\r\n", "a,".repeat(400_000));
+    let raw = format!(
+        "From: x@example.com\r\n{}Subject: S\r\n\r\ncorps",
+        field.repeat(20)
+    );
+    let started = std::time::Instant::now();
+    let info = arcmail_mime::inspect(raw.as_bytes());
+    assert_eq!(info.to.len(), 1000);
+    assert_eq!(
+        (info.subject.as_str(), info.body_text.as_str()),
+        ("S", "corps")
+    );
+    assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+
+    // Chaque adresse aussi : mille noms de 64 Kio en feraient autant.
+    let long = format!(
+        "Cc: \"{}\" <{}@example.com>\r\n\r\n",
+        "n".repeat(60_000),
+        "l".repeat(60_000)
+    );
+    let cc = arcmail_mime::inspect(long.as_bytes()).cc.remove(0);
+    assert!(cc.name.unwrap().len() <= 1000 && cc.address.len() <= 1000);
+}
+
+/// Mille adresses au plafond, ou un identifiant sans fin, pèsent des Mo que chaque lecture du dossier relit.
+#[test]
+fn a_field_weighs_little_whatever_it_holds() {
+    let long = |i: usize| {
+        format!(
+            "\"{}{i}\" <{}{i}@example.com>",
+            "n".repeat(900),
+            "l".repeat(900)
+        )
+    };
+    let list: Vec<_> = (0..400).map(long).collect();
+    let field = |name: &str| format!("{name}: {}\r\n", list.join(", "));
+    let id = "i".repeat(60_000);
+    let raw = format!(
+        "{0}{0}{1}Subject: S\r\nMessage-ID: <{id}@x>\r\nReferences: <{id}@x> <b@x>\r\n\r\n",
+        field("From"),
+        field("To")
+    );
+    let info = inspect(raw.as_bytes());
+    for list in [&info.from, &info.to] {
+        let bytes = |a: &arcmail_core::Address| a.name.as_ref().unwrap().len() + a.address.len();
+        let total: usize = list.iter().map(bytes).sum();
+        assert!((60_000..=65_536).contains(&total), "{total}");
+        assert!(list[0].address.ends_with("0@example.com"));
+    }
+    assert_eq!(info.message_id.unwrap().len(), 1000);
+    assert_eq!(info.thread_key.len(), 1000);
+    assert_eq!(info.references[1], "b@x");
+}
+
+#[test]
+fn several_parts_come_in_one_reading() {
+    let part = |i: usize| format!("--b\r\nContent-Type: application/x\r\n\r\npiece {i}\r\n");
+    let raw = format!(
+        "Content-Type: multipart/mixed; boundary=b\r\n\r\n{}--b--\r\n",
+        (0..5).map(part).collect::<String>()
+    );
+    let found = arcmail_mime::extract_parts(raw.as_bytes(), |n| n != 1, 14);
+    let same: Vec<_> = [0, 2]
+        .iter()
+        .map(|&n| extract_part(raw.as_bytes(), n).unwrap())
+        .collect();
+    assert_eq!(found, same);
+}
+
+/// Des millions de lignes d'en-tête : les premières comptent, le corps reste lisible.
+#[test]
+fn header_lines_without_number_are_capped() {
+    let raw = format!("Subject: S\r\n{}\r\ncorps", "a:\n".repeat(3_000_000));
+    let info = arcmail_mime::inspect(raw.as_bytes());
+    assert_eq!(
+        (info.subject.as_str(), info.body_text.as_str()),
+        ("S", "corps")
+    );
+}

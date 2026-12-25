@@ -45,7 +45,7 @@ Il est souvent encore sur le serveur mail, ou dans le fichier d'où il venait. D
 | Vieux mail jamais vu | archivé, puis jugé par un passage, compté et journalisé | jamais archivé, en silence |
 | Coût | 40 octets par mail supprimé | aucun |
 
-L'empreinte ne peut écarter qu'un mail déjà jugé, compté et inscrit au journal : c'est la plus sûre. La table `expired_messages` garde l'empreinte et la date, rien du contenu. Un mail écarté est compté (`expired`) dans la synchronisation et l'import, jamais en silence. L'empreinte n'écarte plus rien si l'option est coupée, si X devient plus grand que l'âge du mail, si l'archive est gelée, ou si le mail existe encore ailleurs et revient avec une date récente.
+L'empreinte ne peut écarter qu'un mail déjà jugé, compté et inscrit au journal : c'est la plus sûre. La table `expired_messages` garde l'empreinte et la date, rien du contenu. Un mail écarté est compté (`expired`) dans la synchronisation et l'import, jamais en silence. L'empreinte n'écarte plus rien si l'option est coupée, si X devient plus grand que l'âge du mail, si l'archive est gelée, ou si le mail existe encore ailleurs et revient avec une date récente. Dans les trois premiers cas, les dossiers sont relus depuis le début à la synchronisation suivante : les mails encore sur le serveur s'archivent de nouveau, le reste n'est pas retéléchargé (`docs/imap.md`).
 
 Un import volontaire pendant que l'option est active est refusé (`expiry_active`), même à blanc ; `accept_expiry` (CLI `--accept-expiry`) l'autorise en connaissance de cause. La migration MailStore, elle, demande de couper l'option d'abord.
 

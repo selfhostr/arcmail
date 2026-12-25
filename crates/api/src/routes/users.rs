@@ -148,6 +148,8 @@ pub(crate) struct TokenView {
     revoked_at: Option<String>,
     #[schema(format = DateTime)]
     last_used_at: Option<String>,
+    /// Revenu d'une sauvegarde : refusé tant que l'administrateur de l'instance ne l'a pas relu.
+    suspended: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -409,6 +411,7 @@ async fn list_tokens(
             expires_at: t.expires_at.map(dto::iso),
             revoked_at: t.revoked_at.map(dto::iso),
             last_used_at: t.last_used_at.map(dto::iso),
+            suspended: t.suspended,
         });
         Ok(Json(views.collect()))
     })

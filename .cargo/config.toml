@@ -1,5 +1,7 @@
 # SQLite appelle fsync par défaut, qui réécrit aussi les dates du fichier à chaque validation.
 # fdatasync garde la même garantie sous Linux (données et taille) pour trois fois moins cher.
+# SQLITE_ENABLE_DBPAGE_VTAB : lire et réécrire une page dans une transaction, pour effacer ce que des
+# suppressions y ont laissé (crates/meta/src/wipe.rs).
 # arcmail-meta refuse de compiler sans ce réglage.
 [env]
-LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC"
+LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC -DSQLITE_ENABLE_DBPAGE_VTAB"

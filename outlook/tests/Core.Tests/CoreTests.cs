@@ -66,13 +66,27 @@ public class ProtocolTests
 public class ServerTests
 {
     [Theory]
-    [InlineData("arcmail:8484", "http://arcmail:8484")]
+    [InlineData("arcmail:8484", "https://arcmail:8484")]
+    [InlineData("http://arcmail:8484", "http://arcmail:8484")]
     [InlineData(" https://mail.exemple.ch/ ", "https://mail.exemple.ch")]
-    [InlineData("192.168.1.10:8484", "http://192.168.1.10:8484")]
+    [InlineData("192.168.1.10:8484", "https://192.168.1.10:8484")]
     public void Adresses_acceptees(string input, string origin)
     {
         Assert.True(ServerAddress.TryParse(input, out var a));
         Assert.Equal(origin, a!.ToString());
+    }
+
+    [Theory]
+    [InlineData("http://arcmail:8484", true)]
+    [InlineData("http://192.168.1.10", true)]
+    [InlineData("https://arcmail", false)]
+    [InlineData("http://localhost:8484", false)]
+    [InlineData("http://127.0.0.1", false)]
+    [InlineData("http://[::1]:8484", false)]
+    public void Le_clair_vers_une_autre_machine_se_signale(string input, bool clear)
+    {
+        Assert.True(ServerAddress.TryParse(input, out var a));
+        Assert.Equal(clear, a!.Cleartext);
     }
 
     [Theory]

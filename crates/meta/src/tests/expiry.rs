@@ -97,6 +97,34 @@ impl Fixture {
     }
 }
 
+/// Comme la purge : un lot s'arrête avant sa taille quand il a déjà beaucoup à effacer.
+#[test]
+fn a_lot_is_bounded_by_what_it_erases() {
+    let f = fixture();
+    let a = f.archive("a");
+    let mut lot = super::purge::crowded(a, 5);
+    for m in &mut lot.messages {
+        m.internal_date = Some(date(2010, 3, 1));
+    }
+    f.db.ingest_batch(&lot).unwrap();
+    f.expire_after(1);
+    let (_, plan) = f.db.expiry_plan(NOW).unwrap().unwrap();
+    let run = f.db.start_expiry_run(&plan, NOW).unwrap();
+    let (mut next, mut counts) = (None, Vec::new());
+    loop {
+        let ExpiryStep::Done { lot, next: after } = f.step(run, next, (500, 500), NOW) else {
+            panic!("arrêté");
+        };
+        counts.extend(lot.map(|l| l.removed));
+        next = after;
+        if next.is_none() {
+            break;
+        }
+    }
+    assert_eq!(counts, [3, 2]);
+    assert_eq!(f.left(a), 0);
+}
+
 #[test]
 fn only_mails_older_than_the_age_leave() {
     let f = fixture();
@@ -322,6 +350,7 @@ fn a_skipped_mail_settles_its_earlier_failure() {
     let a = f.archive("a");
     let mut lot = batch(a, "INBOX", NOW, &[]);
     lot.failures = vec![NewFailure {
+        archived: false,
         origin: imap(7, 3),
         reason: "illisible".into(),
     }];

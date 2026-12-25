@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     Cursor, Scope,
     outbox::{PART_IS_CITED, PART_MESSAGES},
-    query::{LIST_ARCHIVE, LIST_FOLDER, LIST_THREAD},
+    query::{LIST_ARCHIVE, LIST_FOLDER, LIST_KEYS, LIST_ONE, LIST_THREAD},
 };
 
 #[test]
@@ -47,6 +47,76 @@ fn cursor_pagination_covers_every_scope() {
     assert!(f.db.list_messages(&missing, None, 1).is_err());
 }
 
+/// Un expéditeur choisit la longueur de l'objet, des adresses et de la clé : ni une ligne ni une page
+/// n'en dépendent, et aucune présence ne manque d'une page à l'autre.
+#[test]
+fn heavy_rows_make_shorter_pages_with_an_exact_cursor() {
+    let f = fixture();
+    let a = f.archive("a");
+    let mails: Vec<_> = (1..=60)
+        .map(|i| {
+            let mut m = mail(&format!("m{i}"));
+            m.internal = Some(date(2024, 1, 1) + i64::from(i / 7));
+            m.thread = if i % 2 == 0 {
+                "k".repeat(60_000)
+            } else {
+                "fil".into()
+            };
+            (imap(1, i), m)
+        })
+        .collect();
+    let mut b = batch(a, "INBOX", NOW, &mails);
+    for m in &mut b.messages {
+        if let crate::MessageContent::New(c) = &mut m.content {
+            let one = arcmail_core::Address {
+                name: Some("\u{1}".repeat(1000)),
+                address: "\"".repeat(1000),
+            };
+            c.info.subject = "\u{1}é".repeat(20_000);
+            c.info.from = vec![one.clone(); 300];
+            c.info.to = vec![one; 300];
+        }
+    }
+    f.db.ingest_batch(&b).unwrap();
+    let list = |cursor| {
+        f.db.list_messages(&Scope::Archive(a), cursor, 1000)
+            .unwrap()
+    };
+    let all = |cursor| f.db.list_archives(&[a], cursor, 1000).unwrap();
+    for read in [&list as &dyn Fn(Option<Cursor>) -> crate::Page<_>, &all] {
+        let (mut seen, mut cursor, mut pages) = (Vec::new(), None, 0);
+        loop {
+            let page = read(cursor);
+            let weight = serde_json::to_string(&page.items).unwrap().len();
+            assert!(weight < 5 << 20, "{weight}");
+            for m in &page.items {
+                assert!(m.subject.len() <= 1000 && m.from.len() == 20 && m.to.len() == 20);
+                assert!(m.thread_key.is_empty() || m.thread_count == 30);
+            }
+            seen.extend(page.items.iter().map(|m| (m.date, m.instance)));
+            pages += 1;
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 60);
+        assert!(pages > 1);
+        assert!(seen.windows(2).all(|w| w[0] > w[1]));
+    }
+    let id =
+        f.db.list_messages(&Scope::Archive(a), None, 1)
+            .unwrap()
+            .items[0]
+            .message;
+    let weight = f.db.message_weight(id).unwrap().unwrap();
+    assert!(!weight.embeds && weight.parts == 0);
+    assert_eq!(
+        f.db.message_weight(arcmail_core::MessageId(9999)).unwrap(),
+        None
+    );
+}
+
 #[test]
 fn lists_use_indexes() {
     let f = fixture();
@@ -55,6 +125,8 @@ fn lists_use_indexes() {
         (LIST_ARCHIVE, "instances_archive", 0),
         (LIST_FOLDER, "instances_folder", 0),
         (LIST_THREAD, "instances_thread", 1),
+        (LIST_ONE, "INTEGER PRIMARY KEY", 0),
+        (LIST_KEYS, "COVERING INDEX instances_archive", 0),
     ] {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let params = vec![1i64; 4 + extra];
@@ -134,5 +206,42 @@ fn integrity_never_reads_a_table_in_hash_order() {
                 "{what} : {step}"
             );
         }
+    }
+}
+
+/// Plusieurs archives réunies donnent les mêmes lignes, dans le même ordre, que chacune à part.
+#[test]
+fn several_archives_merge_into_one_list() {
+    let f = fixture();
+    let archives: Vec<_> = ["a", "b", "c"].iter().map(|n| f.archive(n)).collect();
+    for (n, archive) in (0u32..).zip(&archives) {
+        let mails: Vec<_> = (1..=9)
+            .map(|i| {
+                let mut m = mail(&format!("m{n}-{i}"));
+                m.internal = Some(date(2024, 1, 1) + i64::from((i + n) / 3));
+                (imap(1, i), m)
+            })
+            .collect();
+        f.db.ingest_batch(&batch(*archive, "INBOX", NOW, &mails))
+            .unwrap();
+    }
+    let mut expected = Vec::new();
+    for archive in &archives {
+        let all = f.db.list_messages(&Scope::Archive(*archive), None, 1000);
+        expected.extend(all.unwrap().items);
+    }
+    expected.sort_by_key(|a| std::cmp::Reverse((a.date, a.instance.0)));
+    for limit in [1, 4, 27, 50] {
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = f.db.list_archives(&archives, cursor, limit).unwrap();
+            seen.extend(page.items);
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(seen, expected, "par {limit}");
     }
 }

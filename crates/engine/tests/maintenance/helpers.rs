@@ -104,6 +104,15 @@ pub fn packs(w: &World) -> Vec<Pack> {
     meta.packs().unwrap()
 }
 
+/// Rien à lui reprocher à elle, même si une plus récente existe.
+pub fn is_sound(check: &BackupCheck) -> bool {
+    let alone = BackupCheck {
+        newer: Vec::new(),
+        ..check.clone()
+    };
+    alone.is_faithful()
+}
+
 pub fn pack_path(w: &World, id: PackId) -> PathBuf {
     w.tenant_dir().join("packs").join(format!("{id}.pack"))
 }

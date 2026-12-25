@@ -123,7 +123,7 @@ impl ApiError {
         &self.message
     }
 
-    fn details(mut self, details: Value) -> Self {
+    pub(crate) fn details(mut self, details: Value) -> Self {
         self.details = Some(details);
         self
     }
@@ -219,6 +219,10 @@ impl From<EngineError> for ApiError {
                 "sync_blocked",
                 "identifiants refusés par le serveur mail, à corriger",
             ),
+            E::TooManyTries { retry_after } => ControlError::RateLimited {
+                retry_after: i64::try_from(retry_after).unwrap_or(i64::MAX),
+            }
+            .into(),
             E::DiskFull { .. } => {
                 tracing::error!(error = %e, "disque presque plein");
                 Self::disk_full()
@@ -251,6 +255,19 @@ impl From<EngineError> for ApiError {
                     "sauvegarde impossible : vérifier le dossier de sauvegarde et les alertes",
                 )
             }
+            E::BackupUnusable { .. } => {
+                tracing::error!(error = %e, "sauvegarde");
+                Self::new(
+                    S::CONFLICT,
+                    "backup_unusable",
+                    "sauvegarde inutilisable : en nommer une autre",
+                )
+            }
+            E::BackupHeld(_) => Self::new(
+                S::CONFLICT,
+                "backup_held",
+                "sauvegardes arrêtées : dossier à confirmer dans l'écran Serveur",
+            ),
             E::Journal(arcmail_journal::Error::Healthy) => Self::new(
                 S::CONFLICT,
                 "journal_healthy",
@@ -329,9 +346,10 @@ impl From<ControlError> for ApiError {
 impl From<ImapError> for ApiError {
     fn from(e: ImapError) -> Self {
         let (code, message) = match &e {
-            ImapError::Config(m) if m == arcmail_imap::ADDRESS_REFUSED => (
+            ImapError::AddressRefused => (
                 "imap_address_refused",
-                "serveur mail hors des réseaux autorisés",
+                "adresse non autorisée : l'administrateur de l'instance l'ajoute dans Réglages, \
+                 « Réseaux autorisés »",
             ),
             ImapError::Config(_) => ("imap_config", "réglages de connexion refusés"),
             ImapError::Dns(_) => ("imap_dns", "serveur mail introuvable"),

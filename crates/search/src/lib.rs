@@ -10,9 +10,9 @@ mod snippet;
 mod text;
 mod types;
 
-pub use index::{Commit, IndexOptions, SearchIndex};
+pub use index::{Commit, IndexOptions, MAX_ATTACHMENTS, SearchIndex};
 pub use query::{Cursor, Hit, Page, Query, Sort};
-pub use snippet::{Segment, snippet};
+pub use snippet::{Excerpter, Segment, snippet};
 pub use types::{AttachmentKind, IndexAttachment, IndexDoc, Location};
 
 /// Version du schéma et de l'analyse du texte. À augmenter dès que l'un des deux change :

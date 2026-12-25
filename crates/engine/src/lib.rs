@@ -35,9 +35,11 @@ mod manage;
 mod overview;
 mod packs;
 mod prepare;
+mod probes;
 mod purge;
 mod read;
 mod redact;
+mod room;
 mod security;
 mod sync;
 mod tenant;
@@ -60,17 +62,19 @@ pub use error::{EngineError, Result};
 pub use expiry::{ExpiryBlocker, ExpiryPreview, ExpiryRunView, ExpiryStatus};
 pub use ingest::TenantSink;
 pub use maintenance::{
-    AbandonedTenant, AcceptedLoss, AnchorSettings, ArchiveLoss, BackupCheck, BackupLoss,
-    BackupReport, BackupSettings, CompactionSettings, EarlierCopy, MaintenanceSettings,
-    MaintenanceTask, MissingTenant, PackLoss, RecompressionSettings, RestoreOptions, RestoreReport,
-    ScrubSettings, SnapshotInfo, TaskOutcome, TaskStatus, TenantCheck, TenantLoss,
-    TenantRestoreReport, list_backups, restore_backup, restore_backup_with, verify_backup,
+    AbandonedTenant, AcceptedLoss, AnchorSettings, ArchiveLoss, BackupCheck, BackupCopies,
+    BackupHold, BackupLoss, BackupReport, BackupSettings, ChosenBackup, CompactionSettings,
+    CopyEvent, EarlierCopy, MaintenanceSettings, MaintenanceTask, MissingTenant, NewerBackup,
+    Outcome, PackLoss, RecompressionSettings, RestoreOptions, RestoreReport, ScrubSettings,
+    SnapshotInfo, TaskOutcome, TaskStatus, TenantCheck, TenantLoss, TenantRestoreReport,
+    TouchedMessage, Verdict, choose_backup, list_backups, restore_backup, restore_backup_with,
+    verify_backup,
 };
 pub use manage::{AccountSettings, AccountView, Backlog, ServerSettings};
 pub use overview::ArchiveSync;
 pub use purge::TenantDeletionCheck;
 pub use read::{
-    Attachment, ListScope, MessageView, SearchHit, SearchPage, SearchRequest, Snippet,
+    Attachment, ListScope, MessageView, ReadCost, SearchHit, SearchPage, SearchRequest, Snippet,
     SnippetSource,
 };
 pub use sync::{

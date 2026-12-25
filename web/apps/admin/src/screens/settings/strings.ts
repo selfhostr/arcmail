@@ -47,9 +47,10 @@ export const t = {
   recompression: 'Recompresser les fichiers pleins',
 
   network: 'Réseau',
-  imap: 'Serveurs mail autorisés',
+  imap: 'Réseaux autorisés',
   imapHint:
-    'Les serveurs IMAP ne peuvent se trouver que dans ces réseaux, par exemple 10.0.0.0/8. Vide : tous.',
+    'Où un serveur mail peut se trouver. Vide : les adresses publiques. Pour un serveur interne, ajoutez son adresse (192.168.1.20/32), plus 0.0.0.0/0 et ::/0 pour garder les serveurs publics. Vaut aussi pour un service d’horodatage interne.',
+  publicOnly: 'Adresses publiques',
   origins: 'Sites autorisés (API)',
   originsHint: 'Sites autorisés à appeler l’API : https://hote, sans chemin.',
 
@@ -71,7 +72,6 @@ export const t = {
 
   none: 'Aucun',
   noneFeminine: 'Aucune',
-  all: 'Tous',
   noFolder: 'Aucun dossier',
   other: 'Autre…',
   otherOf: (label: string, unit: string) => `${label} (${unit})`,

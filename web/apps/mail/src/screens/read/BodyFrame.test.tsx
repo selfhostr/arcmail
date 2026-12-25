@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { cleanup, render } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BodyFrame, markLinks, readFacts, SANDBOX } from './BodyFrame.tsx';
 import { clearMarks, markWords } from './findInDoc.ts';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 const parse = (html: string) => new DOMParser().parseFromString(html, 'text/html');
 
@@ -34,6 +37,23 @@ describe('cadre du corps', () => {
     expect(doc.getElementById('a')?.title).toContain('mal.example.net');
     expect(doc.getElementById('b')?.title).toBe('https://ok.example.com/');
     expect(doc.getElementById('c')?.hasAttribute('title')).toBe(false);
+  });
+
+  it('ne laisse pas Firefox résoudre un lien survolé, et garde le lien au clavier', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 Gecko/20100101 Firefox/159.0');
+    const doc = parse(
+      '<head><style>a{color:red}</style></head><body><a id="a" href="https://ok.example.com/">ici</a><a id="b" href="#bas">bas</a></body>',
+    );
+    // Deux fois : le corps est posé avant la fin du chargement, puis après.
+    markLinks(doc);
+    markLinks(doc);
+    const a = doc.getElementById('a');
+    expect(a?.hasAttribute('href')).toBe(false);
+    expect([a?.getAttribute('role'), a?.getAttribute('tabindex')]).toEqual(['link', '0']);
+    expect(a?.title).toBe('https://ok.example.com/');
+    expect(doc.getElementById('b')?.getAttribute('href')).toBe('#bas');
+    // Les règles du mail viennent après la nôtre.
+    expect(doc.head.firstElementChild?.textContent).toContain('data-arcmail-href');
   });
 
   it('ne lit les faits que dans les meta de l’en-tête', () => {

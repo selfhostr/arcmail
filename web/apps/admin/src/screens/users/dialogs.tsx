@@ -41,7 +41,7 @@ export function CreateDialog({ tenant, onClose, onDone }: Done & { tenant: Membe
       title={s.create}
       submitLabel={s.createSubmit}
       pending={create.isPending}
-      canSubmit={login.trim() !== '' && [...password].length >= 10}
+      canSubmit={login.trim() !== '' && [...password].length >= 12}
       error={create.error ? why(create.error) : null}
       onSubmit={() => create.mutate()}
       onClose={onClose}
@@ -123,7 +123,7 @@ export function PasswordDialog({ user, onClose, onDone }: Done & { user: User })
       intro={s.passwordIntro}
       submitLabel={s.save}
       pending={change.isPending}
-      canSubmit={[...password].length >= 10}
+      canSubmit={[...password].length >= 12}
       error={change.error ? why(change.error) : null}
       onSubmit={() => change.mutate()}
       onClose={onClose}

@@ -53,6 +53,9 @@ pub enum AlertKind {
     /// Un sceau du journal n'a pas encore sa preuve externe.
     AnchorPending,
     BackupFailed,
+    /// Le dossier de sauvegarde attend une décision : [`crate::Engine::resume_backups`]. Rien n'y est
+    /// sauvegardé.
+    BackupHeld,
     /// Aucune sauvegarde réussie depuis plus d'un jour de trop.
     BackupLate,
     /// L'heure du serveur est trop loin de la dernière retenue : la rétention ne s'y fie plus.
@@ -62,13 +65,16 @@ pub enum AlertKind {
     RulesUnconfirmed,
     /// Aucune sauvegarde automatique n'est réglée, et aucune n'a été faite à la main récemment.
     BackupNotConfigured,
-    /// Messages archivés à une autre taille que celle annoncée par le serveur : peut-être tronqués
-    /// chez lui. `subject` est l'archive, `count` le nombre de messages. Gardée en base jusqu'à
+    /// Messages archivés à une autre taille que celle annoncée par le serveur, avec des octets nuls, ou
+    /// qu'il rend maintenant autrement : peut-être abîmés chez lui. `subject` est l'archive, `count` le nombre de messages. Gardée en base jusqu'à
     /// `TenantHandle::acknowledge_size_mismatches`.
     SizeMismatch,
     /// Le serveur mail refuse les identifiants d'un compte : plus rien n'y est archivé avant leur
     /// correction. `subject` est le compte.
     CredentialsRefused,
+    /// Le serveur mail a réutilisé des UID, comme après la restauration d'une sauvegarde : les dossiers
+    /// touchés ont été relus en entier. `subject` est le compte. Reste une semaine.
+    MailServerRewound,
     /// Le nettoyage d'une boîte attend une nouvelle confirmation : rien n'y est supprimé. `subject`
     /// est le compte.
     CleanupHeld,
@@ -77,6 +83,11 @@ pub enum AlertKind {
     CleanupFailed,
     /// La suppression des vieux mails attend une nouvelle confirmation : rien n'est supprimé.
     ExpiryHeld,
+    /// Utilisateurs et jetons d'API revenus d'une sauvegarde, à relire
+    /// (`Control::settle_restored_access`). Les jetons sont suspendus d'ici là.
+    AccessRestored,
+    /// Le dossier de sauvegarde ne répond plus du tout.
+    BackupSilent,
     /// Peu de place libre. `subject` : `data` ou `backup`. Critique sous la réserve du moteur.
     DiskLow,
 }

@@ -26,7 +26,7 @@ cd web && pnpm install
 pnpm typecheck && pnpm lint && pnpm test && pnpm build
 ```
 
-Keep `.cargo/config.toml`: SQLite must be compiled with `-DHAVE_FDATASYNC`, and `arcmail-meta` refuses to build without it.
+Keep `.cargo/config.toml`: SQLite must be compiled with `-DHAVE_FDATASYNC` and `-DSQLITE_ENABLE_DBPAGE_VTAB`, and `arcmail-meta` refuses to build without it.
 
 Some comments and documents mention scripts in `dev/` (end-to-end tests against a mail server, demo instance): they drive our own build machine and are not published.
 

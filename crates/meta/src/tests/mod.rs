@@ -13,6 +13,7 @@ mod query;
 mod random;
 mod reading;
 mod retention;
+mod wipe;
 
 use crate::{
     Error, IngestBatch, MessageContent, MetaDb, NewAccount, NewArchive, NewBlob, NewContent,
@@ -221,6 +222,7 @@ pub fn batch(
         })
         .collect();
     IngestBatch {
+        resumed: false,
         archive,
         folder: FolderPath(vec![folder.into()]),
         now,

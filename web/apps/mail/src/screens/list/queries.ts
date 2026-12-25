@@ -5,6 +5,8 @@ import type { ListScope } from '../../shell/paths.ts';
 import { type Filters, isEmpty, toRequest } from '../search/params.ts';
 
 export const PAGE = 100;
+/** Chaque résultat fait relire son corps pour l'extrait : la moitié d'une page de liste. */
+export const SEARCH_PAGE = 50;
 
 export type Row = {
   /** La présence dans la liste : un message rangé à deux endroits y est deux fois. */
@@ -82,7 +84,7 @@ export async function fetchResults(
 ): Promise<Page> {
   const found = await api('post', '/api/v1/tenants/{tenant}/search', {
     path: { tenant },
-    body: toRequest(filters, cursor, PAGE),
+    body: toRequest(filters, cursor, SEARCH_PAGE),
     signal,
   });
   return {

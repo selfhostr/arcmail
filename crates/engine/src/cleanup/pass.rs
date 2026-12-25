@@ -4,12 +4,13 @@
 use super::{
     CleanupFailure, CleanupFailureKind as Kind, Work,
     proof::{self, BackupSource, verified_backup},
-    rules::{Judge, KeptReason, unexpected},
+    rules::{Judge, KeptReason, Proof, unexpected},
 };
 use crate::{
     EngineError, Result,
     alerts::lock,
     events,
+    probes::Probe,
     tenant::{Chore, Tenant},
 };
 use arcmail_core::{AccountId, FolderPath, Timestamp};
@@ -24,13 +25,16 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// UID dont la base est relue en une fois pendant le tri.
 const VIEW: usize = 2000;
 /// Nouvelles connexions pour retirer nos drapeaux après une coupure.
 const RECOVERIES: u32 = 3;
+
+const REFETCHED: &str =
+    "archivé, mais le serveur en rend maintenant une autre version : elle sera archivée aussi";
 
 pub(super) type Kept = BTreeMap<KeptReason, u64>;
 
@@ -57,6 +61,7 @@ impl From<CleanupError> for Halt {
     fn from(e: CleanupError) -> Self {
         let kind = match &e {
             CleanupError::Imap(ImapError::Auth(_)) => Kind::Auth,
+            CleanupError::Imap(ImapError::AddressRefused) => Kind::Address,
             CleanupError::Imap(ImapError::Cancelled) | CleanupError::Stopped => Kind::Stopped,
             CleanupError::Imap(_) => Kind::Connection,
             CleanupError::NoUidPlus => Kind::NoUidPlus,
@@ -131,15 +136,42 @@ pub(super) async fn sort(
     session: &mut CleanupSession,
     stop: &CancelToken,
 ) -> Result<(Vec<Sorted>, Vec<(FolderPath, String)>), Halt> {
+    let started = Instant::now();
+    let patience = tenant.shared.config.cleanup.max_duration;
     let folders = session.folders().await?;
     let (mut out, mut skipped) = (Vec::new(), Vec::new());
     for folder in &folders {
         if stop.is_cancelled() {
             return Err(stopped());
         }
+        if started.elapsed() > patience {
+            let what = "serveur trop lent pour lire toute la boîte";
+            return Err(Halt::Failed(CleanupFailure::new(Kind::Connection, what)));
+        }
         // Deux noms du serveur pour un seul chemin : l'archive ne les distingue pas.
         if folders.iter().filter(|f| f.path == folder.path).count() > 1 {
             skipped.push((folder.path.clone(), "deux dossiers de même nom".into()));
+            continue;
+        }
+        let empty = |uid_validity| Sorted {
+            folder: folder.clone(),
+            uid_validity,
+            ready: Vec::new(),
+            waiting: Vec::new(),
+            kept: Kept::new(),
+        };
+        if !folder.personal {
+            // Rien à y trier. Les compter suffit pour que l'aperçu le dise ; un dossier public qui
+            // refuse de s'ouvrir n'est pas un ennui.
+            let count = match session.count(folder).await {
+                Err(CleanupError::Refused(_)) => 0,
+                other => other?,
+            };
+            let mut sorted = empty(0);
+            if count > 0 {
+                sorted.kept.insert(KeptReason::Shared, count);
+            }
+            out.push(sorted);
             continue;
         }
         let survey = match session.survey(folder).await {
@@ -149,13 +181,7 @@ pub(super) async fn sort(
             }
             other => other?,
         };
-        let mut sorted = Sorted {
-            folder: folder.clone(),
-            uid_validity: survey.uid_validity,
-            ready: Vec::new(),
-            waiting: Vec::new(),
-            kept: Kept::new(),
-        };
+        let mut sorted = empty(survey.uid_validity);
         if survey.unreadable > 0 {
             sorted
                 .kept
@@ -253,7 +279,12 @@ fn begin(tenant: &Tenant, account: AccountId) -> Result<Option<Start>> {
     }))
 }
 
-pub(super) async fn run(tenant: Arc<Tenant>, account: AccountId, work: Arc<Work>) {
+pub(super) async fn run(
+    tenant: Arc<Tenant>,
+    account: AccountId,
+    work: Arc<Work>,
+    probe: Option<Probe>,
+) {
     let start = match blocking(&tenant, move |t| begin(t, account)).await {
         Ok(Some(start)) => start,
         Ok(None) | Err(EngineError::Closed | EngineError::NotFound) => return,
@@ -268,6 +299,7 @@ pub(super) async fn run(tenant: Arc<Tenant>, account: AccountId, work: Arc<Work>
         account,
         work,
         start,
+        probe,
         tally: Tally::default(),
         note: None,
     };
@@ -357,6 +389,8 @@ struct Pass {
     account: AccountId,
     work: Arc<Work>,
     start: Start,
+    /// Première connexion avec les réglages actuels du compte.
+    probe: Option<Probe>,
     tally: Tally,
     /// Un souci qui n'a pas arrêté le passage. Le premier compte.
     note: Option<CleanupFailure>,
@@ -365,6 +399,9 @@ struct Pass {
 impl Pass {
     async fn drive(&mut self) -> Result<(), Halt> {
         let mut session = connect(&self.start.config, &self.work).await?;
+        if let Some(probe) = self.probe.take() {
+            probe.succeeded();
+        }
         // Avant tout : un drapeau oublié peut faire effacer le message par un autre client.
         self.reconcile(&mut session).await?;
         let (Some(policy), Ok(backup)) = (self.start.policy.clone(), self.start.backup.clone())
@@ -421,12 +458,14 @@ impl Pass {
         }
         let mut left: usize = sorted.iter().map(|s| s.ready.len()).sum();
         let tuning = self.tenant.shared.config.cleanup;
+        let started = Instant::now();
         let mut quota = tuning.max_per_pass;
         for folder in &sorted {
             for batch in folder.ready.chunks(tuning.batch.max(1)) {
                 self.tally.remaining = count(left);
                 let batch = &batch[..batch.len().min(quota)];
-                if batch.is_empty() {
+                // Le reste attend le passage suivant, comme au-delà du nombre permis.
+                if batch.is_empty() || started.elapsed() > tuning.max_duration {
                     return Ok(());
                 }
                 if self.work.soft.is_cancelled() {
@@ -489,9 +528,20 @@ impl Pass {
         let found = session.inspect(&uids).await?;
         self.tally
             .keep(KeptReason::Gone, uids.len().saturating_sub(found.len()));
+        let snapshot = backup.snapshot.clone();
+        let (found, proofs) = self
+            .read_back(
+                session,
+                &folder,
+                validity,
+                found,
+                proofs,
+                &policy.rules,
+                &snapshot,
+            )
+            .await?;
 
         let (messages, path, rules) = (found.clone(), folder.clone(), policy.rules.clone());
-        let snapshot = backup.snapshot.clone();
         let planning = move |t: &Tenant| {
             let now = t.now();
             let mut refused = Vec::new();
@@ -518,6 +568,20 @@ impl Pass {
                 .meta
                 .plan_marks(account, &path.path, validity, &uids, now, judge)?;
             t.reject(account, &path.path, validity, &snapshot, &refused);
+            // Le serveur rend autre chose que l'archive : laquelle est la bonne, rien ne le dit. Les deux
+            // seront gardées.
+            let differs = |uid: &u32| {
+                messages
+                    .iter()
+                    .any(|m| m.uid == *uid && m.content.is_some())
+            };
+            let other = refused.iter().filter(|r| r.1 == KeptReason::Content);
+            let mut other: Vec<u32> = other.map(|r| r.0).filter(differs).collect();
+            other.sort_unstable();
+            if !other.is_empty() {
+                let meta = &t.meta;
+                meta.refetch(account, &path.path, validity, &other, REFETCHED, now)?;
+            }
             t.faults().hit("cleanup.planned")?;
             Ok((chosen, refused, current))
         };
@@ -549,6 +613,45 @@ impl Pass {
             Some(e) => Err(e.into()),
             None => Ok(()),
         }
+    }
+
+    /// Relit sur le serveur ceux que rien d'autre ne retient. Leur empreinte est jugée ensuite, avec le
+    /// reste.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_back(
+        &mut self,
+        session: &mut CleanupSession,
+        folder: &FolderInfo,
+        validity: u32,
+        found: Vec<ServerMessage>,
+        proofs: HashMap<u32, Proof>,
+        rules: &CleanupRules,
+        snapshot: &str,
+    ) -> Result<(Vec<ServerMessage>, HashMap<u32, Proof>), Halt> {
+        let account = self.account;
+        let (at, rules, name) = (folder.clone(), rules.clone(), snapshot.to_owned());
+        let sorting = move |t: &Tenant| {
+            let uids: Vec<u32> = found.iter().map(|m| m.uid).collect();
+            let view = t
+                .meta
+                .cleanup_view(account, &at.path, validity, &uids, t.now())?;
+            let judge = Judge::new(&at, &rules, &view, Some(&name));
+            let worth = |m: &ServerMessage| judge.worth_reading(m, proofs.get(&m.uid)).is_ok();
+            let (worth, rest): (Vec<_>, Vec<_>) = found.into_iter().partition(worth);
+            Ok((worth, rest, proofs))
+        };
+        let (mut worth, rest, proofs) = blocking(&self.tenant, sorting).await?;
+        if let Err(e) = session.read_back(&mut worth).await {
+            // Le message qui fait couper la connexion ne doit pas la faire couper à chaque passage.
+            let unread = worth.iter().filter(|m| m.content.is_none());
+            let unread: Vec<_> = unread.map(|m| (m.uid, KeptReason::Content)).collect();
+            self.tenant
+                .reject(account, &folder.path, validity, snapshot, &unread);
+            return Err(e.into());
+        }
+        worth.extend(rest);
+        worth.sort_unstable_by_key(|m| m.uid);
+        Ok((worth, proofs))
     }
 
     /// Inscrit ce que chaque message est devenu. Les douteux gardent leur marque en base.
@@ -686,7 +789,10 @@ impl Tenant {
         }
         for (uid, reason) in refused {
             use KeptReason as K;
-            if matches!(reason, K::Damaged | K::MessageId | K::NotBackedUp) {
+            if matches!(
+                reason,
+                K::Damaged | K::MessageId | K::Content | K::NotBackedUp
+            ) {
                 let key = (account, path.clone(), validity, *uid);
                 rejected.uids.insert(key, *reason);
             }

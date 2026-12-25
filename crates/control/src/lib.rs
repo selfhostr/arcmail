@@ -8,11 +8,13 @@ mod db;
 mod error;
 mod keys;
 mod master;
+mod restored;
 mod session;
 mod settings;
 mod tenants;
 mod throttle;
 mod totp;
+mod trail;
 mod two_factor;
 mod users;
 
@@ -24,12 +26,12 @@ pub use crypto::{Secret, SecretKey};
 pub use error::{ControlError, Result};
 pub use keys::SecretScope;
 pub use master::{MasterKey, MasterKeySource};
-pub use session::{ApiTokenInfo, NewApiToken, Session, SessionPort, TokenId};
+pub use restored::{RestoredAccess, RestoredToken, RestoredUser, suspend_restored_access};
+pub use session::{ApiTokenInfo, NewApiToken, Session, SessionPort, SettledTokens, TokenId};
 pub use settings::{SecretSetting, Settings, SettingsPatch, cleartext_to_remote, valid_origin};
 pub use tenants::{DeleteConfirmation, TenantDeletion, TenantInfo};
-pub use two_factor::{
-    Challenge, ChallengeStep, Enrollment, SecondFactorStatus, SecurityEvent, SignIn,
-};
+pub use trail::SecurityEvent;
+pub use two_factor::{Challenge, ChallengeStep, Enrollment, SecondFactorStatus, SignIn};
 pub use users::{NewUser, UserChange, UserId, UserInfo};
 
 pub use argon2::Params as PasswordParams;
@@ -76,6 +78,7 @@ pub struct Control {
     /// Haché factice : un utilisateur inconnu coûte autant qu'un mot de passe faux.
     dummy_hash: String,
     data_dir: PathBuf,
+    connections: trail::Connections,
     #[cfg(test)]
     crash_at: std::sync::atomic::AtomicU8,
 }
@@ -105,6 +108,7 @@ impl Control {
             options,
             dummy_hash,
             data_dir: data_dir.to_path_buf(),
+            connections: Default::default(),
             #[cfg(test)]
             crash_at: Default::default(),
         };

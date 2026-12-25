@@ -439,11 +439,57 @@ fn an_expired_mail_does_not_come_back_from_the_server() {
         let counters = ticket.wait().await.unwrap().counters;
         assert_eq!((counters.expired, w.contents()[&fresh].len()), (6, 1));
 
-        // Option coupée : renuméroté, le dossier revient en entier.
+        // Option coupée : le dossier renuméroté revient en entier, celui qui n'a pas bougé aussi.
         w.t().disable_expiry(&w.admin).unwrap();
         server.with(|s| s.folder("INBOX").validity += 1);
         assert_eq!(sync().await.expired, 0);
-        assert_eq!(left(), 4);
+        assert_eq!(list_all(&w.t(), &w.admin, archive).len(), 7);
         w.check();
+    });
+}
+
+/// L'option coupée, allongée, ou l'archive gelée : ce qu'elle avait écarté et qui est encore sur le serveur
+/// s'archive de nouveau, sans attendre que quelqu'un l'y remette.
+#[test]
+fn what_the_server_still_has_comes_back_once_the_option_no_longer_applies() {
+    block_on(async {
+        type Way = fn(&World, ArchiveId);
+        let ways: [(&str, Way); 4] = [
+            ("coupée", |w, _| {
+                _ = w.t().disable_expiry(&w.admin).unwrap()
+            }),
+            ("allongée", |w, _| _ = enable(w, 50)),
+            ("gelée", |w, a| {
+                w.t()
+                    .add_hold(&w.admin, HoldTarget::Archive(a), "litige")
+                    .unwrap();
+            }),
+            ("pareille", |w, _| _ = enable(w, YEARS)),
+        ];
+        for (name, way) in ways {
+            let w = World::new();
+            let server = Server::start(|s| {
+                for n in 0..4 {
+                    s.put("INBOX", doc(n), &received(NOW - 10 * YEAR), "");
+                }
+                s.put("INBOX", doc(9), &received(NOW - DAY), "");
+            })
+            .await;
+            let (_, archive) = connect(&w, &server, "alice", server::PASSWORD);
+            let sync = async |w: &World| {
+                let ticket = w.t().sync_now(&w.admin, archive).unwrap();
+                let done = ticket.wait().await.unwrap();
+                assert_eq!(done.failure, None);
+                (done.counters.stored, w.contents()[&archive].len())
+            };
+            assert_eq!(sync(&w).await, (5, 5));
+            enable(&w, YEARS);
+            w.drain();
+            assert_eq!(sync(&w).await, (0, 1), "{name}");
+            way(&w, archive);
+            w.clock.advance(60);
+            let back = if name == "pareille" { 0 } else { 4 };
+            assert_eq!(sync(&w).await, (back, 1 + back as usize), "{name}");
+        }
     });
 }

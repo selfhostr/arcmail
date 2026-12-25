@@ -79,7 +79,7 @@ pub(crate) struct Parsed {
     pub stored: BlobHash,
     /// Empreinte recalculée sur les octets.
     pub computed: BlobHash,
-    /// Sceau, rapport de scrub, mise de côté ou journal remplacé : la vérification relit ces
+    /// Sceau, ancrage, rapport de scrub, mise de côté ou journal remplacé : la vérification relit ces
     /// entrées en entier.
     pub audited: bool,
 }
@@ -135,7 +135,7 @@ pub(crate) fn parse(line: &[u8]) -> Result<Parsed, &'static str> {
         computed: BlobHash::of(prefix),
         audited: matches!(
             &*head.kind,
-            "seal" | "scrub" | "partial_line_quarantined" | "journal_replaced"
+            "seal" | "scrub" | "anchored" | "partial_line_quarantined" | "journal_replaced"
         ),
     })
 }

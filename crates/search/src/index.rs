@@ -25,7 +25,8 @@ const MIN_MEMORY_PER_THREAD: usize = 15_000_000;
 const MAX_SUBJECT_BYTES: usize = 8 * 1024;
 const MAX_NAME_BYTES: usize = 512;
 const MAX_ADDRESSES: usize = 500;
-const MAX_ATTACHMENTS: usize = 500;
+/// Pièces d'un message que l'index retient. Celui qui prépare les documents n'a pas à en lire plus.
+pub const MAX_ATTACHMENTS: usize = 500;
 const PURGE_ATTEMPTS: usize = 600;
 const PURGE_PAUSE: Duration = Duration::from_millis(500);
 

@@ -18,58 +18,54 @@
 //! Un client refusé n'arrête pas la sauvegarde des autres : il y est noté absent, et ses copies
 //! d'avant restent. Une sauvegarde expirée qui en porte une est réduite à elle seule.
 
+pub(crate) use crate::maintenance::destination::sealed_manifest;
 use crate::{
     Engine, EngineError, Result,
     alerts::lock,
     clock,
     error::Context,
     events,
-    locks::DirLock,
     maintenance::{
         abandon,
         catalog::{Catalog, CitedPack, open_frozen, sql},
         check::{TenantFiles, check_tenant},
+        copies::{self, CopyEvent, FolderRecord},
+        destination::{
+            Brief, Briefs, FORMAT, PARTIAL, Store, bounded, briefs, copy_file, few, free_name,
+            hash_file, hash_pack, listed, open_root, open_snapshot, safe, sealed_in, snapshots,
+            split, write_manifest,
+        },
         require_instance,
         scrub::{Expected, check_pack},
         settings::SettingsFile,
-        state::{MAX_STATE, read_json, write_atomic, write_json},
     },
-    packs::sync_dir,
-    tenant::{Chore, Tenant, create_dir},
+    tenant::{Chore, Tenant},
 };
-use arcmail_control::{Access, Control, SecretScope};
+use arcmail_control::Access;
 use arcmail_core::{BlobHash, PackId, TenantId, Timestamp};
+use arcmail_journal::folder::{Folder, open_plain};
 use arcmail_meta::premigration;
 use arcmail_meta::{BackupMark, ClockStatus};
 use arcmail_store::{PackReader, pack_file_name};
-use rusqlite::{Connection, OpenFlags, backup::StepResult};
+use rusqlite::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File, OpenOptions, TryLockError},
-    io::{ErrorKind, Read, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::{Component, Path, PathBuf},
-    time::Duration,
+    fs::{self, File},
+    io::ErrorKind,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
-const FORMAT: u32 = 1;
-const MARKER: &str = "arcmail-backup.json";
-pub(crate) const MANIFEST: &str = "manifest.json";
-pub(crate) const SEAL: &str = "manifest.seal";
-const PARTIAL: &str = ".partial";
-const DELETING: &str = ".deleting";
 /// Suite du nom d'une sauvegarde réduite aux clients dont les copies n'expirent pas.
 const REDUCED: &str = "garde";
 const EXPIRED: &str = "copie arrivée au bout de sa durée de garde";
-const MAX_SEAL: u64 = 4096;
-/// Fin d'un pack scellé, hors de l'empreinte que la base en garde.
-const TRAILER_LEN: u64 = 240;
-/// Place à laisser sur le disque de destination.
-const MARGIN: u64 = 64 << 20;
+/// Dans une sauvegarde en préparation : une copie partagée à refaire, le temps de la contrôler.
+const REMAKING: &str = "refaite";
 const DAY: i64 = 86_400;
+/// Fichiers abîmés nommés, par sauvegarde.
+const MAX_NAMED: usize = 5;
 /// Date d'un nom de dossier.
 pub(crate) const STAMP: &str = "%Y%m%dT%H%M%SZ";
 /// Copies de la base de contrôle avant de renoncer, quand des clients sont supprimés sans cesse.
@@ -95,16 +91,10 @@ const EXCLUDED: [(&str, &str); 5] = [
         "historique et dictionnaire de l'entretien : reconstitués",
     ),
     (
-        "backup-state.json",
+        "backup-state.json, backup-copies.json",
         "historique des sauvegardes de l'instance d'origine",
     ),
 ];
-
-#[derive(Serialize, Deserialize)]
-struct Marker {
-    format: u32,
-    instance: Uuid,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Manifest {
@@ -120,11 +110,18 @@ pub(crate) struct Manifest {
     pub key_fingerprint: String,
     pub reminder: String,
     /// Fichiers propres à cette sauvegarde, en chemins relatifs.
+    #[serde(deserialize_with = "bounded")]
     pub files: Vec<FileEntry>,
+    #[serde(deserialize_with = "few")]
     pub tenants: Vec<TenantEntry>,
     /// Clients que la base de contrôle cite et dont rien n'est ici.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "few",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub missing: Vec<MissingEntry>,
+    #[serde(deserialize_with = "few")]
     pub excluded: Vec<Excluded>,
 }
 
@@ -153,9 +150,11 @@ pub(crate) struct TenantEntry {
     /// Le journal d'origine contenait déjà des anomalies.
     pub journal_damaged: bool,
     /// Packs scellés, dans `packs/<client>/`.
+    #[serde(deserialize_with = "bounded")]
     pub packs: Vec<PackEntry>,
     /// Packs copiés dans la sauvegarde elle-même : encore ouverts, ou dont la copie partagée est
     /// une autre version qu'il ne faut pas perdre.
+    #[serde(deserialize_with = "bounded")]
     pub open_packs: Vec<OpenEntry>,
 }
 
@@ -196,6 +195,14 @@ pub struct BackupReport {
     pub packs_copied: u64,
     /// Déjà présents, copiés par une sauvegarde précédente.
     pub packs_reused: u64,
+    /// Copies partagées relues en entier à ce passage.
+    pub packs_checked: u64,
+    /// Copies trouvées abîmées sur le support, et refaites depuis l'original sain.
+    pub packs_repaired: Vec<PackId>,
+    /// Sauvegardes gardées dont les fichiers propres ont été relus en entier à ce passage.
+    pub snapshots_checked: u64,
+    /// Celles dont l'un s'est abîmé, trouvées à ce passage ou avant.
+    pub snapshots_damaged: Vec<String>,
     pub bytes_copied: u64,
     /// Packs que l'original avait déjà perdus ou abîmés, sans bonne copie antérieure.
     pub packs_damaged: Vec<PackId>,
@@ -204,6 +211,8 @@ pub struct BackupReport {
     /// Anciennes sauvegardes effacées, leur durée de garde passée.
     pub expired: Vec<String>,
     pub packs_removed: u64,
+    /// Pourquoi, clients absents à part, elle ne se restaurerait pas en entier.
+    pub incomplete: Vec<String>,
     /// Ce qui n'a pas pu être fait sans remettre la sauvegarde en cause.
     pub warnings: Vec<String>,
     /// Empreinte de contrôle de la clé maître nécessaire à la restauration.
@@ -250,6 +259,21 @@ impl BackupReport {
             "{} : {} client(s), {} pack(s) copié(s), {} déjà là, {} octets",
             self.snapshot, self.tenants, self.packs_copied, self.packs_reused, self.bytes_copied
         );
+        if self.packs_checked > 0 {
+            text.push_str(&format!(", {} copie(s) relue(s)", self.packs_checked));
+        }
+        if !self.packs_repaired.is_empty() {
+            text.push_str(&format!(
+                ", {} copie(s) abîmée(s) sur le support et refaite(s)",
+                self.packs_repaired.len()
+            ));
+        }
+        if self.snapshots_checked > 0 {
+            text.push_str(&format!(
+                ", {} sauvegarde(s) d'avant relue(s)",
+                self.snapshots_checked
+            ));
+        }
         if !self.packs_damaged.is_empty() {
             text.push_str(&format!(
                 ", {} pack(s) déjà abîmé(s) dans l'original",
@@ -292,388 +316,25 @@ pub(crate) fn bad(what: impl Into<String>) -> EngineError {
     EngineError::Backup(what.into())
 }
 
-pub(crate) struct Copied {
-    pub len: u64,
-    pub whole: BlobHash,
-    /// Sans la fin d'un pack scellé.
-    pub body: BlobHash,
-}
-
-/// Copie `from` sous un nom provisoire, puis la met en place. `limit` : s'arrêter là, le reste
-/// n'existait pas au moment de l'instantané.
-pub(crate) fn copy_file(
-    from: &Path,
-    to: &Path,
-    limit: Option<u64>,
-    stopping: &dyn Fn() -> bool,
-) -> Result<Copied> {
-    let what = || format!("copie vers {}", to.display());
-    let source = File::open(from).ctx(format!("lecture de {}", from.display()))?;
-    let len = source.metadata().ctx(what())?.len();
-    let len = limit.map_or(len, |l| l.min(len));
-    let mut name = to.as_os_str().to_os_string();
-    name.push(PARTIAL);
-    let partial = PathBuf::from(name);
-    let mut target = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&partial)
-        .ctx(what())?;
-
-    let body_len = len.saturating_sub(TRAILER_LEN);
-    let (mut whole, mut body) = (blake3::Hasher::new(), blake3::Hasher::new());
-    let mut source = source.take(len);
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut done = 0u64;
-    loop {
-        if stopping() {
-            return Err(EngineError::Closed);
-        }
-        let n = match source.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e).ctx(format!("lecture de {}", from.display())),
-        };
-        let chunk = &buffer[..n];
-        target.write_all(chunk).ctx(what())?;
-        whole.update(chunk);
-        let left = usize::try_from(body_len.saturating_sub(done)).unwrap_or(usize::MAX);
-        body.update(&chunk[..n.min(left)]);
-        done += n as u64;
-    }
-    target.sync_all().ctx(what())?;
-    drop(target);
-    fs::rename(&partial, to).ctx(what())?;
-    Ok(Copied {
-        len: done,
-        whole: BlobHash(*whole.finalize().as_bytes()),
-        body: BlobHash(*body.finalize().as_bytes()),
-    })
-}
-
-pub(crate) fn free_space(dir: &Path) -> Result<u64> {
-    let stat = rustix::fs::statvfs(dir)
-        .map_err(std::io::Error::from)
-        .ctx("lecture de l'espace libre")?;
-    Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
-}
-
-fn exists(path: &Path) -> Result<bool> {
-    path.try_exists()
-        .ctx(format!("lecture de {}", path.display()))
-}
-
-/// Un chemin du manifeste ne sort jamais de son dossier.
-pub(crate) fn safe(path: &str) -> Result<&Path> {
-    let p = Path::new(path);
-    let plain = p.components().all(|c| matches!(c, Component::Normal(_)));
-    if path.is_empty() || !plain {
-        return Err(bad("chemin refusé dans le manifeste"));
-    }
-    Ok(p)
-}
-
-/// Fichiers ordinaires sous `dir`, en chemins relatifs triés.
-fn walk(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<()> {
-    for entry in fs::read_dir(dir).ctx(format!("lecture de {}", dir.display()))? {
-        let entry = entry.ctx(format!("lecture de {}", dir.display()))?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| bad("nom de fichier illisible"))?;
-        let relative = format!("{prefix}{name}");
-        if entry.file_type().ctx("lecture d'un dossier")?.is_dir() {
-            walk(&entry.path(), &format!("{relative}/"), out)?;
-        } else {
-            out.push(relative);
-        }
-    }
-    out.sort();
-    Ok(())
-}
-
-/// Rend durable le contenu de chaque dossier : un fichier copié puis renommé peut encore disparaître
-/// avec une coupure tant que son dossier n'est pas écrit.
-pub(crate) fn sync_tree(dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(dir).ctx(format!("lecture de {}", dir.display()))? {
-        let entry = entry.ctx(format!("lecture de {}", dir.display()))?;
-        if entry.file_type().ctx("lecture d'un dossier")?.is_dir() {
-            sync_tree(&entry.path())?;
-        }
-    }
-    sync_dir(dir)
-}
-
-/// Empreintes d'un pack scellé : le fichier entier, puis ce que la base en garde.
-fn hash_pack(path: &Path) -> Result<(BlobHash, BlobHash)> {
-    let what = || format!("lecture de {}", path.display());
-    let file = File::open(path).ctx(what())?;
-    let len = file.metadata().ctx(what())?.len();
-    let mut file = &file;
-    let mut hasher = blake3::Hasher::new();
-    let body = file.take(len.saturating_sub(TRAILER_LEN));
-    hasher.update_reader(body).ctx(what())?;
-    let body = BlobHash(*hasher.finalize().as_bytes());
-    hasher.update_reader(&mut file).ctx(what())?;
-    Ok((BlobHash(*hasher.finalize().as_bytes()), body))
-}
-
-fn hash_file(path: &Path) -> Result<(u64, BlobHash)> {
-    let what = || format!("lecture de {}", path.display());
-    let mut hasher = blake3::Hasher::new();
-    hasher
-        .update_reader(File::open(path).ctx(what())?)
-        .ctx(what())?;
-    Ok((hasher.count(), BlobHash(*hasher.finalize().as_bytes())))
-}
-
-fn seal_object(snapshot: &str) -> String {
-    format!("backup:{snapshot}")
-}
-
-/// Dossier de sauvegarde ouvert, réservé à cette instance.
-struct Store {
-    root: PathBuf,
-    _lock: DirLock,
-}
-
-impl Store {
-    fn open(root: &Path, data_dir: &Path, instance: Uuid) -> Result<Self> {
-        // Un montage absent ne doit pas devenir un dossier local, rempli en silence.
-        let root = root
-            .canonicalize()
-            .map_err(|e| bad(format!("dossier {} inaccessible : {e}", root.display())))?;
-        if !root.is_dir() {
-            return Err(bad(format!("{} n'est pas un dossier", root.display())));
-        }
-        let data = data_dir.canonicalize().ctx("dossier de données")?;
-        if root.starts_with(&data) {
-            return Err(bad("la destination est dans le dossier de données"));
-        }
-        let marker = root.join(MARKER);
-        match read_json::<Marker>(&marker, 4096)? {
-            Some(m) if m.format != FORMAT => {
-                return Err(bad(format!("format {} inconnu", m.format)));
-            }
-            Some(m) if m.instance != instance => {
-                return Err(bad(
-                    "ce dossier contient les sauvegardes d'une autre instance",
-                ));
-            }
-            Some(_) => {}
-            None => {
-                let mut entries = fs::read_dir(&root).ctx("lecture de la destination")?;
-                let other = entries.find_map(|e| {
-                    let name = e.ok()?.file_name();
-                    (name != "lost+found" && name != "lock").then_some(name)
-                });
-                if let Some(name) = other {
-                    let name = name.to_string_lossy().into_owned();
-                    return Err(bad(format!("la destination n'est pas vide : {name}")));
-                }
-            }
-        }
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(root.join("lock"))
-            .ctx("verrou de la destination")?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(bad("une autre sauvegarde est en cours")),
-            Err(TryLockError::Error(e)) => return Err(e).ctx("verrou de la destination"),
-        }
-        let _lock = DirLock(lock);
-        if !exists(&marker)? {
-            let format = FORMAT;
-            write_json(&marker, &Marker { format, instance })?;
-        }
-        create_dir(&root.join("snapshots"))?;
-        create_dir(&root.join("packs"))?;
-        Ok(Self { root, _lock })
-    }
-
-    fn require_space(&self, bytes: u64) -> Result<()> {
-        let free = free_space(&self.root)?;
-        let needed = bytes.saturating_add(MARGIN);
-        if free < needed {
-            return Err(EngineError::DiskFull { free, needed });
-        }
-        Ok(())
-    }
-
-    /// Restes d'une sauvegarde ou d'un effacement interrompus.
-    fn clean(&self) -> Result<()> {
-        let dir = self.root.join("snapshots");
-        for name in names(&dir)? {
-            if name.ends_with(PARTIAL) || name.ends_with(DELETING) {
-                fs::remove_dir_all(dir.join(&name)).ctx("effacement d'un reste")?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Retire une sauvegarde : elle disparaît d'un coup, l'effacement suit.
-    fn remove(&self, name: &str) -> Result<()> {
-        let dir = self.root.join("snapshots");
-        let doomed = dir.join(format!("{name}{DELETING}"));
-        fs::rename(dir.join(name), &doomed).ctx("retrait d'une sauvegarde")?;
-        sync_dir(&dir)?;
-        fs::remove_dir_all(&doomed).ctx("retrait d'une sauvegarde")
-    }
-
-    /// Efface les packs qu'aucune des sauvegardes gardées ne cite, sans toucher à ceux des clients
-    /// `held` : une copie que plus rien ne cite peut être tout ce qui reste de l'un d'eux.
-    fn sweep(&self, kept: &[Manifest], held: &HashSet<TenantId>) -> Result<u64> {
-        let cited: HashSet<(String, String)> = kept
-            .iter()
-            .flat_map(|m| &m.tenants)
-            .flat_map(|t| {
-                let tenant = t.id.to_string();
-                t.packs
-                    .iter()
-                    .map(move |p| (tenant.clone(), pack_file_name(p.id)))
-            })
-            .collect();
-        let packs = self.root.join("packs");
-        let mut removed = 0;
-        for tenant in names(&packs)? {
-            let dir = packs.join(&tenant);
-            // Rien d'autre que nos propres noms n'est jamais effacé.
-            let Ok(id) = tenant.parse::<TenantId>() else {
-                continue;
-            };
-            if held.contains(&id) || !dir.is_dir() {
-                continue;
-            }
-            let mut left = 0;
-            for file in names(&dir)? {
-                let name = file.strip_suffix(PARTIAL).unwrap_or(&file);
-                let ours = name
-                    .strip_suffix(".pack")
-                    .is_some_and(|n| n.parse::<PackId>().is_ok());
-                if !ours || cited.contains(&(tenant.clone(), file.clone())) {
-                    left += 1;
-                    continue;
-                }
-                fs::remove_file(dir.join(&file)).ctx("effacement d'un pack sauvegardé")?;
-                removed += 1;
-            }
-            if left == 0 {
-                fs::remove_dir(&dir).ctx("effacement d'un dossier vide")?;
-            }
-        }
-        Ok(removed)
-    }
-}
-
-fn names(dir: &Path) -> Result<Vec<String>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).ctx(format!("lecture de {}", dir.display())),
-    };
-    let mut out = Vec::new();
-    for entry in entries {
-        let entry = entry.ctx(format!("lecture de {}", dir.display()))?;
-        out.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    out.sort();
-    Ok(out)
-}
-
-/// Sauvegardes d'un dossier : celles qui ne se lisent pas, puis les autres dans l'ordre où elles
-/// ont été faites.
-pub(crate) fn snapshots(root: &Path) -> Result<Vec<(String, Result<Manifest>)>> {
-    let dir = root.join("snapshots");
-    let mut out = Vec::new();
-    for name in names(&dir)? {
-        if name.ends_with(PARTIAL) || name.ends_with(DELETING) {
-            continue;
-        }
-        let manifest = read_manifest(&dir.join(&name), &name);
-        out.push((name, manifest));
-    }
-    out.sort_by_key(|(_, m)| m.as_ref().ok().map(|m| m.number));
-    Ok(out)
-}
-
-pub(crate) fn read_manifest(dir: &Path, name: &str) -> Result<Manifest> {
-    // Une ligne par pack : la limite large laisse passer des centaines de milliers de packs.
-    let manifest: Manifest = read_json(&dir.join(MANIFEST), 8 * MAX_STATE)
-        .map_err(|e| bad(format!("{name} : {e}")))?
-        .ok_or_else(|| bad(format!("{name} : manifeste absent")))?;
-    if manifest.format != FORMAT {
-        return Err(bad(format!("{name} : format {} inconnu", manifest.format)));
-    }
-    if manifest.snapshot != name {
-        return Err(bad(format!("{name} : manifeste d'une autre sauvegarde")));
-    }
-    Ok(manifest)
-}
-
-/// Le manifeste, si `control` reconnaît son sceau : c'est bien celui que le moteur a écrit.
-pub(crate) fn sealed_manifest(control: &Control, dir: &Path, name: &str) -> Result<Manifest> {
-    let sealed = fs::metadata(dir.join(SEAL)).ctx("sceau du manifeste")?;
-    if sealed.len() > MAX_SEAL {
-        return Err(bad("sceau du manifeste illisible"));
-    }
-    let sealed = fs::read(dir.join(SEAL)).ctx("sceau du manifeste")?;
-    let digest = control
-        .decrypt_secret(SecretScope::Instance, &seal_object(name), &sealed)
-        .map_err(|_| bad("sceau du manifeste faux : sauvegarde altérée"))?;
-    let bytes = fs::read(dir.join(MANIFEST)).ctx("lecture du manifeste")?;
-    if digest[..] != BlobHash::of(&bytes).as_bytes()[..] {
-        return Err(bad("manifeste modifié depuis la sauvegarde"));
-    }
-    // Relu depuis les octets vérifiés : le fichier a pu changer entre les deux lectures.
-    serde_json::from_slice(&bytes).map_err(|_| bad("manifeste illisible"))
-}
-
-/// Écrit le manifeste et son sceau, dans un dossier encore provisoire. Rend son empreinte.
-fn write_manifest(control: &Control, dir: &Path, manifest: &Manifest) -> Result<BlobHash> {
-    let bytes = serde_json::to_vec_pretty(manifest)
-        .map_err(|_| EngineError::Internal("manifeste non sérialisable".into()))?;
-    let digest = BlobHash::of(&bytes);
-    // Seul le détenteur de la clé peut produire ce sceau : un manifeste réécrit se voit.
-    let seal = control.encrypt_secret(
-        SecretScope::Instance,
-        &seal_object(&manifest.snapshot),
-        digest.as_bytes(),
-    )?;
-    write_atomic(&dir.join(SEAL), &seal)?;
-    write_atomic(&dir.join(MANIFEST), &bytes)?;
-    Ok(digest)
-}
-
-/// Sauvegarde la plus récente d'avant `before` qui contient ce client.
-pub(crate) fn last_copy(
-    all: &[(String, Result<Manifest>)],
-    tenant: TenantId,
-    before: &Manifest,
-) -> Option<String> {
-    let manifests = all.iter().filter_map(|(_, m)| m.as_ref().ok());
-    manifests
-        .filter(|m| m.number < before.number && m.tenants.iter().any(|t| t.id == tenant))
+/// Sauvegarde la plus récente d'avant la n° `before` qui contient ce client.
+pub(crate) fn last_copy(all: &Briefs, tenant: TenantId, before: u64) -> Option<String> {
+    let readable = all.iter().filter_map(|(_, m)| m.as_ref().ok());
+    readable
+        .filter(|m| m.number < before && m.tenants.contains(&tenant))
         .max_by_key(|m| m.number)
         .map(|m| m.snapshot.clone())
 }
 
 /// Ce que les dates disent à tort de cette sauvegarde : une autre, faite avant, est datée d'après,
 /// ou l'inverse. La plus proche de chaque côté suffit.
-pub(crate) fn misdated(all: &[(String, Result<Manifest>)], chosen: &Manifest) -> Vec<String> {
-    let manifests = || all.iter().filter_map(|(_, m)| m.as_ref().ok());
-    let before = manifests()
+pub(crate) fn misdated(all: &Briefs, chosen: &Brief) -> Vec<String> {
+    let readable = || all.iter().filter_map(|(_, m)| m.as_ref().ok());
+    let before = readable()
         .rev()
         .find(|m| m.number < chosen.number && m.created_at > chosen.created_at);
-    let after = manifests().find(|m| m.number > chosen.number && m.created_at < chosen.created_at);
+    let after = readable().find(|m| m.number > chosen.number && m.created_at < chosen.created_at);
     let pairs = [before.map(|m| (m, chosen)), after.map(|m| (chosen, m))];
-    let say = |(first, then): (&Manifest, &Manifest)| {
+    let say = |(first, then): (&Brief, &Brief)| {
         format!(
             "{} (n° {}) a été faite après {} (n° {}), malgré sa date : l'horloge du serveur s'est \
              trompée pour l'une des deux",
@@ -683,59 +344,24 @@ pub(crate) fn misdated(all: &[(String, Result<Manifest>)], chosen: &Manifest) ->
     pairs.into_iter().flatten().map(say).collect()
 }
 
-/// Sauvegardes de ce dossier qui contiennent ce client, par nom. Erreur si l'une ne se lit pas, ou
-/// si le dossier n'est pas celui des sauvegardes de l'instance : un support non monté est vide, et
-/// ne prouve rien.
-pub(crate) fn copies_of(root: &Path, instance: Uuid, tenant: TenantId) -> Result<Vec<String>> {
-    let marker = read_json::<Marker>(&root.join(MARKER), 4096)?;
-    if marker.is_none_or(|m| m.instance != instance) {
-        return Err(bad(format!(
-            "{} ne contient pas les sauvegardes de cette instance : support non monté ?",
-            root.display()
-        )));
-    }
-    let mut found = Vec::new();
-    for (name, manifest) in snapshots(root)? {
-        if manifest?.tenants.iter().any(|t| t.id == tenant) {
-            found.push(name);
-        }
-    }
-    Ok(found)
-}
-
-/// Premier nom libre parmi `base`, `base-2`, `base-3`…
-pub(crate) fn free_name(dir: &Path, base: &str) -> Result<String> {
-    let mut name = base.to_owned();
-    let mut again = 1;
-    while exists(&dir.join(&name))? {
-        again += 1;
-        name = format!("{base}-{again}");
-    }
-    Ok(name)
-}
-
 /// Sauvegardes présentes dans un dossier, sans contrôle de leur contenu : voir
 /// [`crate::verify_backup`].
 pub fn list_backups(access: &Access, source: &Path) -> Result<Vec<SnapshotInfo>> {
     require_instance(access)?;
-    if !source.is_dir() {
-        return Err(bad(format!("dossier {} inaccessible", source.display())));
-    }
-    let describe = |(name, manifest): (String, Result<Manifest>)| match manifest {
-        Ok(m) => SnapshotInfo {
+    let root = open_root(source)?;
+    Ok(listed(&root)?.into_iter().map(describe).collect())
+}
+
+pub(crate) fn describe((name, found): (String, Result<Brief>)) -> SnapshotInfo {
+    match found {
+        Ok(b) => SnapshotInfo {
             name,
-            number: Some(m.number),
-            created_at: Some(m.created_at),
-            tenants: count(m.tenants.len()),
-            missing: m.missing.iter().map(|t| t.id).collect(),
-            bytes: m.files.iter().map(|f| f.size).sum::<u64>()
-                + m.tenants
-                    .iter()
-                    .flat_map(|t| &t.packs)
-                    .filter(|p| p.state != PackState::Missing)
-                    .map(|p| p.size)
-                    .sum::<u64>(),
-            key_fingerprint: Some(m.key_fingerprint),
+            number: Some(b.number),
+            created_at: Some(b.created_at),
+            tenants: count(b.tenants.len()),
+            missing: b.missing,
+            bytes: b.bytes,
+            key_fingerprint: Some(b.key_fingerprint),
             problem: None,
         },
         Err(e) => SnapshotInfo {
@@ -748,8 +374,7 @@ pub fn list_backups(access: &Access, source: &Path) -> Result<Vec<SnapshotInfo>>
             key_fingerprint: None,
             problem: Some(e.to_string()),
         },
-    };
-    Ok(snapshots(source)?.into_iter().map(describe).collect())
+    }
 }
 
 fn count(n: usize) -> u64 {
@@ -760,9 +385,16 @@ fn count(n: usize) -> u64 {
 struct Run<'a> {
     engine: &'a Engine,
     store: &'a Store,
-    work: PathBuf,
+    work: Folder,
     /// Bonnes copies des sauvegardes précédentes.
     known: HashMap<(TenantId, PackId), PackEntry>,
+    copies: FolderRecord,
+    /// Sauvegarde d'avant celle-ci.
+    used_at: Timestamp,
+    /// Copies à relire à ce passage, pas encore relues.
+    due: HashSet<PackId>,
+    /// Copiés à ce passage.
+    fresh: HashSet<PackId>,
     /// Une sauvegarde précédente ne se lit pas : on ne sait pas quelles copies elle cite.
     unreadable: bool,
     /// Pourquoi celle-ci ne se restaurerait pas en entier.
@@ -773,22 +405,25 @@ struct Run<'a> {
 }
 
 impl Engine {
-    /// Rend aussi `false` si la sauvegarde, publiée, ne se restaurerait pas en entier.
-    pub(crate) fn write_backup(
-        &self,
-        destination: &Path,
-        keep_days: u32,
-    ) -> Result<(BackupReport, bool)> {
+    /// Publiée, elle ne se restaurerait peut-être pas en entier : voir [`BackupReport::verdict`].
+    pub(crate) fn write_backup(&self, destination: &Path, keep_days: u32) -> Result<BackupReport> {
         let shared = self.shared();
         let faults = &shared.config.faults;
-        let instance = shared.maintenance.settings.instance()?;
-        let store = Store::open(destination, &shared.data_dir, instance)?;
+        let settings = &shared.maintenance.settings;
+        let identity = self.backup_identity(destination)?;
+        let instance = identity.instance;
+        let store = Store::open(destination, &shared.data_dir, &identity)?;
+        settings.note_folder(destination)?;
         store.clean()?;
         let mut warnings = Vec::new();
         let mut known = HashMap::new();
         // Une sauvegarde illisible sera signalée au moment d'effacer.
         let (mut unreadable, mut last) = (0, 0);
-        for (_, manifest) in snapshots(&store.root)? {
+        let mut kept = Vec::new();
+        for (name, manifest) in snapshots(self.control(), &store.root)? {
+            if let Ok(m) = &manifest {
+                kept.push((name, m.files.iter().map(|f| f.size).sum()));
+            }
             unreadable += u64::from(manifest.is_err());
             last = manifest.as_ref().map_or(0, |m| m.number).max(last);
             for tenant in manifest.iter().flat_map(|m| &m.tenants) {
@@ -798,17 +433,27 @@ impl Engine {
         }
 
         let now = (shared.config.clock)();
-        let dir = store.root.join("snapshots");
-        let name = free_name(&dir, &now.strftime(STAMP).to_string())?;
-        let work = dir.join(format!("{name}{PARTIAL}"));
-        create_dir(&work)?;
+        let dir = &store.snapshots;
+        let name = free_name(dir, &now.strftime(STAMP).to_string())?;
+        let partial = format!("{name}{PARTIAL}");
+        let what = "préparation de la sauvegarde";
+        let work = dir.make(&partial).ctx(what)?;
         faults.hit("backup.started")?;
 
+        let mut copies = copies::record(&shared.data_dir, destination);
+        let period = shared.maintenance.settings.load()?.scrub.period_days;
+        let due = copies.due(&known, period, now.as_second());
+        let used_at = copies.used_at;
+        copies.used_at = now.as_second();
         let mut run = Run {
+            used_at,
             engine: self,
             store: &store,
-            work: work.clone(),
+            work: work.try_clone().ctx(what)?,
             known,
+            copies,
+            due,
+            fresh: HashSet::new(),
             unreadable: unreadable > 0,
             doubts: Vec::new(),
             refused: BTreeMap::new(),
@@ -819,33 +464,51 @@ impl Engine {
                 missing: Vec::new(),
                 packs_copied: 0,
                 packs_reused: 0,
+                packs_checked: 0,
+                packs_repaired: Vec::new(),
+                snapshots_checked: 0,
+                snapshots_damaged: Vec::new(),
                 bytes_copied: 0,
                 packs_damaged: Vec::new(),
                 accepted_losses: Vec::new(),
                 expired: Vec::new(),
                 packs_removed: 0,
+                incomplete: Vec::new(),
                 warnings: Vec::new(),
                 key_fingerprint: String::new(),
                 reminder: REMINDER,
             },
         };
-        let tenants = run.copy_instance()?;
+        let tenants = run.copy_instance().and_then(|tenants| {
+            run.check_the_others()?;
+            run.check_the_snapshots(&kept, period)?;
+            Ok(tenants)
+        });
+        run.copies.missing = run.refused.keys().copied().collect();
+        // Même si la suite échoue : ce qui a été relu ou refait l'a été.
+        copies::store(&shared.data_dir, destination, run.copies.clone())?;
+        let tenants = tenants?;
+        warnings.extend(run.lasting_damage());
         let (mut report, doubts, refused) = (run.report, run.doubts, run.refused);
         report.tenants = count(tenants.len());
         report.key_fingerprint = key_fingerprint(&work.join("control.sqlite"))?;
         for file in [SettingsFile::NAME, abandon::FILE] {
             let from = shared.data_dir.join(file);
-            if exists(&from)? {
-                copy_file(&from, &work.join(file), None, &|| false)?;
+            match File::open(&from) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                source => {
+                    let source = source.ctx(format!("lecture de {}", from.display()))?;
+                    copy_file(source, &work, file, None, &|| false)?;
+                }
             }
         }
 
-        sync_tree(&work)?;
-        let mut paths = Vec::new();
-        walk(&work, "", &mut paths)?;
+        work.sync_all().ctx(what)?;
+        let paths = work.files().ctx(what)?;
         let mut files = Vec::with_capacity(paths.len());
         for path in paths {
-            let (size, blake3) = hash_file(&work.join(&path))?;
+            let file = work.file_at(Path::new(&path)).ctx(what)?;
+            let (size, blake3) = hash_file(file).ctx(what)?;
             files.push(FileEntry { path, size, blake3 });
         }
         let manifest = Manifest {
@@ -877,12 +540,12 @@ impl Engine {
         faults.hit("backup.before_manifest")?;
         let digest = write_manifest(self.control(), &work, &manifest)?;
         faults.hit("backup.before_publish")?;
-        fs::rename(&work, dir.join(&name)).ctx("mise en place de la sauvegarde")?;
-        sync_dir(&dir)?;
+        dir.rename(&partial, dir, &name)
+            .and_then(|()| dir.sync())
+            .ctx("mise en place de la sauvegarde")?;
         faults.hit("backup.published")?;
 
         // La sauvegarde existe : la suite ne peut plus la faire échouer.
-        let complete = doubts.is_empty() && refused.is_empty();
         let sound = doubts.is_empty();
         let expired = if doubts.is_empty() {
             match self.unconfirmed_clock(&manifest.tenants) {
@@ -894,24 +557,26 @@ impl Engine {
             }
         } else {
             // Elle ne remplace pas les précédentes : ce sont peut-être les dernières bonnes.
-            warnings.extend(doubts);
+            warnings.extend(doubts.iter().cloned());
+            report.incomplete = doubts;
             warnings.push("sauvegarde incomplète, aucune ancienne effacée".into());
             Ok(())
         };
         if !refused.is_empty() {
             // Après les effacements : la copie citée est encore là.
-            let all = snapshots(&store.root).unwrap_or_else(|e| {
+            let all = briefs(self.control(), &store.root).unwrap_or_else(|e| {
                 warnings.push(e.to_string());
                 Vec::new()
             });
             let missing = refused.into_iter().map(|(tenant, reason)| MissingTenant {
                 tenant,
                 reason,
-                last_copy: last_copy(&all, tenant, &manifest),
+                last_copy: last_copy(&all, tenant, manifest.number),
             });
             report.missing = missing.collect();
             warnings.extend(report.missing.iter().map(ToString::to_string));
         }
+        let complete = report.verdict().is_faithful();
         let copies = if sound {
             self.drop_migration_copies(&manifest.tenants, complete)
         } else {
@@ -933,7 +598,7 @@ impl Engine {
             tracing::warn!(snapshot = %name, %warning, "sauvegarde");
         }
         tracing::info!(snapshot = %name, "{}", report.summary());
-        Ok((report, complete))
+        Ok(report)
     }
 
     /// Pourquoi l'horloge ne peut pas dire quelles sauvegardes ont vieilli. En avance de cent jours,
@@ -975,7 +640,7 @@ impl Engine {
         let (mut kept, mut old, mut unreadable) = (Vec::new(), Vec::new(), Vec::new());
         // Datée de l'avenir, une sauvegarde a au moins l'âge de la suivante.
         let mut date = now;
-        for (name, manifest) in snapshots(&store.root)?.into_iter().rev() {
+        for (name, manifest) in snapshots(self.control(), &store.root)?.into_iter().rev() {
             let Ok(m) = manifest else {
                 unreadable.push(name);
                 continue;
@@ -1043,10 +708,10 @@ impl Engine {
         held: &HashSet<TenantId>,
     ) -> Result<Manifest> {
         let faults = &self.shared().config.faults;
-        let dir = store.root.join("snapshots");
-        let from = dir.join(&manifest.snapshot);
+        let dir = &store.snapshots;
+        let from = open_snapshot(&store.root, &manifest.snapshot)?;
         // Le nouveau sceau ne doit pas couvrir un manifeste que quelqu'un aurait réécrit.
-        let mut reduced = sealed_manifest(self.control(), &from, &manifest.snapshot)?;
+        let mut reduced = sealed_in(self.control(), &from, &manifest.snapshot)?;
         let gone = reduced.tenants.iter().map(|t| t.id);
         let gone: Vec<TenantId> = gone.filter(|id| !held.contains(id)).collect();
         reduced.tenants.retain(|t| held.contains(&t.id));
@@ -1062,36 +727,48 @@ impl Engine {
             }));
         let suffix = format!("-{REDUCED}");
         let date = manifest.snapshot.split(&suffix).next().unwrap_or_default();
-        reduced.snapshot = free_name(&dir, &format!("{date}{suffix}"))?;
+        reduced.snapshot = free_name(dir, &format!("{date}{suffix}"))?;
 
-        let work = dir.join(format!("{}{PARTIAL}", reduced.snapshot));
-        create_dir(&work)?;
+        let what = "réduction d'une sauvegarde";
+        let partial = format!("{}{PARTIAL}", reduced.snapshot);
+        let work = dir.make(&partial).ctx(what)?;
         for file in &reduced.files {
-            let path = safe(&file.path)?;
-            let (from, to) = (from.join(path), work.join(path));
-            if let Some(parent) = to.parent() {
-                create_dir(parent)?;
-            }
+            let (parent, name) = split(safe(&file.path)?)?;
+            let source = from.descend(parent).ctx(what)?;
+            let source = source.ok_or_else(|| bad(format!("{} : absent", file.path)))?;
+            let to = work.make_all(parent).ctx(what)?;
             // Le même fichier sous un second nom : ni place, ni relecture. Certains supports ne
             // savent pas le faire.
-            if faults.hit("backup.link").is_ok() && fs::hard_link(&from, &to).is_ok() {
+            if faults.hit("backup.link").is_ok() && source.link(name, &to, name).is_ok() {
                 continue;
             }
-            store.require_space(file.size)?;
-            let copied = copy_file(&from, &to, None, &|| {
-                self.shared().maintenance.is_stopping()
-            })?;
-            if copied.whole != file.blake3 {
-                return Err(bad(format!("{} : modifié", file.path)));
-            }
+            self.copy_reduced(store, &source, &to, name, file)?;
         }
         write_manifest(self.control(), &work, &reduced)?;
-        sync_tree(&work)?;
+        work.sync_all().ctx(what)?;
         faults.hit("backup.before_reduce")?;
-        fs::rename(&work, dir.join(&reduced.snapshot)).ctx("réduction d'une sauvegarde")?;
-        sync_dir(&dir)?;
+        dir.rename(&partial, dir, &reduced.snapshot)
+            .and_then(|()| dir.sync())
+            .ctx(what)?;
         faults.hit("backup.reduced")?;
         Ok(reduced)
+    }
+
+    fn copy_reduced(
+        &self,
+        store: &Store,
+        source: &Folder,
+        to: &Folder,
+        name: &str,
+        file: &FileEntry,
+    ) -> Result<()> {
+        store.require_space(file.size)?;
+        let source = source.file(name).ctx("réduction d'une sauvegarde")?;
+        let stopping = || self.shared().maintenance.is_stopping();
+        if copy_file(source, to, name, None, &stopping)?.whole != file.blake3 {
+            return Err(bad(format!("{} : modifié", file.path)));
+        }
+        Ok(())
     }
 
     /// Une base sauvegardée depuis sa migration n'a plus besoin de sa copie d'avant. Celle de la
@@ -1178,8 +855,9 @@ impl Run<'_> {
         let faults = &self.engine.shared().config.faults;
         let mut done: BTreeMap<TenantId, TenantEntry> = BTreeMap::new();
         for _ in 0..MAX_ROUNDS {
+            let from = self.engine.data_dir().join("control.sqlite");
+            self.copy_database(&from, &self.work, "control.sqlite", &|| !self.stopping())?;
             let control = self.work.join("control.sqlite");
-            self.copy_control(&control)?;
             faults.hit("backup.control_copied")?;
             let live = live_tenants(&control)?;
             let gone: Vec<TenantId> = done.keys().filter(|t| !live.contains(t)).copied().collect();
@@ -1229,39 +907,46 @@ impl Run<'_> {
     }
 
     fn forget_tenant(&self, tenant: TenantId) -> Result<()> {
-        let dir = self.work.join("tenants").join(tenant.to_string());
-        match fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e).ctx("retrait d'un client supprimé"),
-            _ => Ok(()),
+        let what = "retrait d'un client supprimé";
+        match self.work.folder("tenants").ctx(what)? {
+            Some(dir) => dir.remove_all(tenant.to_string()).ctx(what),
+            None => Ok(()),
         }
     }
 
-    fn copy_control(&self, to: &Path) -> Result<()> {
-        match fs::remove_file(to) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                return Err(e).ctx("copie de la base de contrôle");
-            }
-            _ => {}
-        }
-        let from = self.engine.data_dir().join("control.sqlite");
-        let size = fs::metadata(&from).ctx("base de contrôle")?.len();
+    /// Copie la base `from` sous `name` : un fichier vide créé par nous, que SQLite remplit. Il n'ouvre
+    /// que par un chemin, et refuse d'y suivre un lien.
+    fn copy_database(
+        &self,
+        from: &Path,
+        to: &Folder,
+        name: &str,
+        going: &(impl Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let what = || format!("copie vers {}", to.join(name).display());
+        let size = fs::metadata(from).ctx(what())?.len();
         self.store.require_space(size.saturating_mul(2))?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let source = Connection::open_with_flags(&from, flags).map_err(sql)?;
-        source.busy_timeout(Duration::from_secs(30)).map_err(sql)?;
-        {
-            let mut target = Connection::open(to).map_err(sql)?;
-            // Tout en un pas : un seul instantané.
-            let step = rusqlite::backup::Backup::new(&source, &mut target)
-                .and_then(|b| b.step(-1))
-                .map_err(sql)?;
-            if step != StepResult::Done {
-                return Err(bad("base de contrôle occupée"));
+        let partial = format!("{name}{PARTIAL}");
+        drop(to.create(&partial).ctx(what())?);
+        match arcmail_meta::copy_database(from, &to.join(&partial), going) {
+            Ok(true) => {}
+            // Le moteur s'arrête, ou le client est supprimé.
+            Ok(false) => return Err(EngineError::Closed),
+            Err(arcmail_meta::Error::Sqlite(e))
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt) =>
+            {
+                tracing::error!(error = %e, "base abîmée, copiée page par page");
+                drop(to.create(&partial).ctx(what())?);
+                arcmail_meta::copy_pages(from, &to.join(&partial))?;
             }
+            Err(e) => return Err(e.into()),
         }
-        File::open(to)
+        // Le fichier que nous avons créé, pas ce qu'un chemin désignerait maintenant.
+        to.file(&partial)
             .and_then(|f| f.sync_all())
-            .ctx("copie de la base de contrôle")
+            .and_then(|()| to.rename(&partial, to, name))
+            .and_then(|()| to.sync())
+            .ctx(what())
     }
 
     fn copy_tenant(&mut self, tenant: &Tenant) -> Result<TenantEntry> {
@@ -1277,19 +962,20 @@ impl Run<'_> {
         let id = tenant.id;
         // Avant la copie de la base : tout pack qu'elle cite reste là jusqu'à la fin.
         let held = tenant.packs.hold();
-        let dir = self.work.join("tenants").join(id.to_string());
-        create_dir(&dir.join("journal"))?;
-        create_dir(&dir.join("packs"))?;
+        let what = "copie d'un client";
+        let dir = self
+            .work
+            .make_all(&Path::new("tenants").join(id.to_string()));
+        let dir = dir.ctx(what)?;
+        let journal_dir = dir.make("journal").ctx(what)?;
+        let packs_dir = dir.make("packs").ctx(what)?;
         let journal = {
             let _op = tenant.enter()?;
             // Aucune livraison entre les deux : un événement est dans la file ou dans le journal,
             // jamais perdu ni répété.
             let _delivering = lock(&tenant.journal.delivering);
-            let size = fs::metadata(tenant.dir.join("meta.sqlite"))
-                .ctx("base d'un client")?
-                .len();
-            self.store.require_space(size.saturating_mul(2))?;
-            tenant.meta.backup_to(dir.join("meta.sqlite"))?;
+            let going = || !self.stopping() && !tenant.is_closing();
+            self.copy_database(tenant.meta.path(), &dir, "meta.sqlite", &going)?;
             self.engine
                 .shared()
                 .config
@@ -1309,13 +995,12 @@ impl Run<'_> {
         let stopping = || maintenance.is_stopping();
         let mut listed = HashSet::new();
         for file in journal {
-            let to = dir.join("journal").join(&file.path);
-            if let Some(parent) = to.parent() {
-                create_dir(parent)?;
-            }
+            let (parent, name) = split(Path::new(&file.path))?;
+            let to = journal_dir.make_all(parent).ctx(what)?;
             self.store.require_space(file.len)?;
             let from = tenant.dir.join("journal").join(&file.path);
-            copy_file(&from, &to, Some(file.len), &stopping)?;
+            let from = open_plain(&from).ctx(format!("lecture de {}", from.display()))?;
+            copy_file(from, &to, name, Some(file.len), &stopping)?;
             listed.insert(file.path);
         }
         // Un autre journal a pu prendre la place, sous le même nom : l'ancien manquerait ici.
@@ -1342,14 +1027,17 @@ impl Run<'_> {
                 continue;
             }
             if pack.sealed {
-                if self.copy_sealed(tenant, &pack, &dir.join("packs"), &mut entry)? {
+                if self.copy_sealed(tenant, &pack, &packs_dir, &mut entry)? {
                     fresh.push(pack);
                 }
             } else {
-                let to = dir.join("packs").join(pack_file_name(pack.id));
+                let name = pack_file_name(pack.id);
                 self.store.require_space(pack.size)?;
                 let from = tenant.packs.path(pack.id);
-                let state = match copy_file(&from, &to, Some(pack.size), &stopping) {
+                let from = File::open(&from).ctx(format!("lecture de {}", from.display()));
+                let copied =
+                    from.and_then(|f| copy_file(f, &packs_dir, &name, Some(pack.size), &stopping));
+                let state = match copied {
                     Ok(c) if c.len == pack.size => PackState::Good,
                     Ok(_) => PackState::Damaged,
                     Err(e) if is_absent(&e) => {
@@ -1379,14 +1067,14 @@ impl Run<'_> {
     fn read_back(
         &mut self,
         tenant: &Tenant,
-        dir: &Path,
+        dir: &Folder,
         catalog: &Catalog,
         fresh: &[CitedPack],
         entry: &mut TenantEntry,
     ) -> Result<()> {
         let id = tenant.id;
         let key = &tenant.maintenance.key;
-        let shared = self.store.root.join("packs").join(id.to_string());
+        let shared = self.store.shared(id)?;
         let ours: HashSet<PackId> = entry.open_packs.iter().map(|p| p.id).collect();
         let path = |pack: PackId| {
             let name = pack_file_name(pack);
@@ -1408,9 +1096,13 @@ impl Run<'_> {
                 file_hash: pack.file_hash,
                 cited: &cited,
             };
-            let check = check_pack(&path(pack.id), key, &expected)?;
+            let path = path(pack.id);
+            let check = check_pack(open_plain(&path), &path, key, &expected)?;
             let accepted = tenant.accepted_loss(pack.id);
             if check.problems.is_empty() {
+                if !ours.contains(&pack.id) {
+                    self.copies.sound(pack.id, self.now());
+                }
                 if accepted.is_some() {
                     tenant.withdraw_loss(pack.id);
                 }
@@ -1448,10 +1140,22 @@ impl Run<'_> {
             journal: dir.join("journal"),
             pack: &path,
             known_bad: &|_| false,
+            accepted: &|_| false,
             journal_known_bad: true,
+            journal_accepted: false,
             already_read: Some(&lost),
         };
-        let check = check_tenant(id, key, &files)?;
+        let mut check = check_tenant(id, key, &files)?;
+        // Un message tiré au hasard ne se relit pas : la copie partagée où il est n'attend pas son tour.
+        let mut repaired = false;
+        for pack in check.suspects.iter().filter(|p| !ours.contains(p)) {
+            if let Some(known) = self.known.get(&(id, *pack)).cloned() {
+                repaired |= self.refresh(id, &known)?;
+            }
+        }
+        if repaired {
+            check = check_tenant(id, key, &files)?;
+        }
         if let Some(first) = check.problems.first() {
             self.doubts.push(format!("client {id} : {first}"));
         }
@@ -1463,6 +1167,160 @@ impl Run<'_> {
         Ok(())
     }
 
+    fn now(&self) -> Timestamp {
+        (self.engine.shared().config.clock)().as_second()
+    }
+
+    /// Relit une copie partagée en entier, et la refait depuis l'original si elle s'est abîmée. Rend
+    /// vrai si elle est saine à la fin.
+    fn refresh(&mut self, tenant: TenantId, known: &PackEntry) -> Result<bool> {
+        self.due.remove(&known.id);
+        self.report.packs_checked += 1;
+        if self.is_sound(tenant, known)? {
+            self.copies.sound(known.id, self.now());
+            return Ok(true);
+        }
+        let event = CopyEvent {
+            tenant,
+            pack: known.id,
+            at: self.now(),
+        };
+        tracing::error!(%tenant, pack = %known.id, "copie abîmée sur le support de sauvegarde");
+        if self.repair(tenant, known)? && self.is_sound(tenant, known)? {
+            tracing::warn!(%tenant, pack = %known.id, "copie refaite depuis l'original");
+            self.report.packs_repaired.push(known.id);
+            self.copies.repaired(event);
+            return Ok(true);
+        }
+        self.copies.damaged.insert(known.id, event);
+        Ok(false)
+    }
+
+    fn is_sound(&self, tenant: TenantId, known: &PackEntry) -> Result<bool> {
+        let read = self
+            .store
+            .shared(tenant)?
+            .file(pack_file_name(known.id))
+            .and_then(hash_file);
+        Ok(read.is_ok_and(|(_, whole)| Some(whole) == known.blake3))
+    }
+
+    /// Remplace une copie par l'original, s'il a encore exactement les octets sauvegardés.
+    fn repair(&self, tenant: TenantId, known: &PackEntry) -> Result<bool> {
+        let name = pack_file_name(known.id);
+        let live = self.engine.shared().tenant_dir(tenant).join("packs");
+        let source = match File::open(live.join(&name)) {
+            Ok(source) => source,
+            Err(e) => {
+                tracing::warn!(%tenant, pack = %known.id, error = %e, "original absent ou illisible");
+                return Ok(false);
+            }
+        };
+        self.store.require_space(known.size)?;
+        let what = "copie à refaire";
+        let place = self.work.make(REMAKING).ctx(what)?;
+        let copied = copy_file(source, &place, &name, None, &|| self.stopping());
+        let done = match copied {
+            Ok(copied) if Some(copied.whole) == known.blake3 => {
+                let shared = self.store.shared(tenant)?;
+                place
+                    .rename(&name, &shared, &name)
+                    .and_then(|()| shared.sync())
+                    .ctx(what)?;
+                true
+            }
+            Err(e) if is_full(&e) || matches!(e, EngineError::Closed) => return Err(e),
+            Ok(_) => false,
+            Err(e) => {
+                tracing::warn!(%tenant, pack = %known.id, error = %e, "original illisible");
+                false
+            }
+        };
+        self.work.remove_all(REMAKING).ctx(what)?;
+        Ok(done)
+    }
+
+    /// Les copies dont c'est le tour et que cette sauvegarde n'emploie pas : celles des clients
+    /// refusés, et celles que seules d'anciennes sauvegardes citent.
+    fn check_the_others(&mut self) -> Result<()> {
+        for ((tenant, id), known) in self.known.clone() {
+            if self.stopping() {
+                return Err(EngineError::Closed);
+            }
+            if self.due.contains(&id) {
+                self.refresh(tenant, &known)?;
+            }
+        }
+        let cited = self.known.keys().map(|(_, id)| *id);
+        let cited = cited.chain(self.fresh.iter().copied()).collect();
+        self.copies.retain(&cited);
+        Ok(())
+    }
+
+    /// Les fichiers propres aux sauvegardes gardées, dont c'est le tour : bases, journaux, packs encore
+    /// ouverts. Rien ne permet de les refaire, mais une sauvegarde sur laquelle on ne peut plus compter doit
+    /// se savoir avant le jour où elle sert.
+    fn check_the_snapshots(&mut self, kept: &[(String, u64)], period: u32) -> Result<()> {
+        let there = kept.iter().map(|(name, _)| name.clone()).collect();
+        self.copies.retain_snapshots(&there);
+        let due = self
+            .copies
+            .due_snapshots(kept, self.used_at, period, self.now());
+        for name in due {
+            let control = self.engine.control();
+            // Retirée ou abîmée depuis la première lecture : le prochain passage le dira.
+            let found = open_snapshot(&self.store.root, &name)
+                .and_then(|dir| Ok((sealed_in(control, &dir, &name)?, dir)));
+            let (manifest, dir) = match found {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!(snapshot = %name, error = %e, "sauvegarde non relue");
+                    continue;
+                }
+            };
+            let mut damaged = Vec::new();
+            for file in &manifest.files {
+                if self.stopping() {
+                    return Err(EngineError::Closed);
+                }
+                let read = dir.file_at(safe(&file.path)?).and_then(hash_file);
+                if !read.is_ok_and(|(_, hash)| hash == file.blake3) {
+                    tracing::error!(snapshot = %name, file = %file.path, "fichier abîmé sur le support de sauvegarde");
+                    damaged.push(file.path.clone());
+                }
+            }
+            self.report.snapshots_checked += 1;
+            self.copies.own_read(&name, damaged, self.now());
+        }
+        self.report.snapshots_damaged = self.copies.own_damaged.keys().cloned().collect();
+        Ok(())
+    }
+
+    /// Une copie abîmée et sans bon original : pour un client refusé, c'est peut-être tout ce qui
+    /// reste, et cela se redit à chaque fois.
+    fn lasting_damage(&self) -> Vec<String> {
+        let held = self.copies.damaged.values();
+        let held = held.filter(|d| self.refused.contains_key(&d.tenant));
+        let own = self.copies.own_damaged.iter().map(|(name, files)| {
+            let shown = &files[..files.len().min(MAX_NAMED)];
+            format!(
+                "la sauvegarde {name} s'est abîmée sur le support ({} fichier(s) : {}) : ne plus compter sur \
+                 elle, les autres ne sont pas touchées",
+                files.len(),
+                shown.join(", ")
+            )
+        });
+        held.map(|d| {
+            format!(
+                "client {} : la copie du pack {} est abîmée sur le support, et l'original ne permet \
+                 pas de la refaire",
+                d.tenant, d.pack
+            )
+        })
+        .chain(own)
+        .collect()
+    }
+
     /// Copie un pack scellé, sauf si une bonne copie existe déjà : rend alors `false`. `own` :
     /// dossier de cette sauvegarde-ci, où la copie est faite avant de rejoindre les copies
     /// partagées.
@@ -1470,29 +1328,47 @@ impl Run<'_> {
         &mut self,
         tenant: &Tenant,
         pack: &CitedPack,
-        own: &Path,
+        own: &Folder,
         entry: &mut TenantEntry,
     ) -> Result<bool> {
         let (id, size) = (pack.id, pack.size);
-        let dir = self.store.root.join("packs").join(tenant.id.to_string());
-        create_dir(&dir)?;
-        let to = dir.join(pack_file_name(id));
-        let sealed_as_expected = |path: &Path| {
-            let sealed =
-                PackReader::open(path, &tenant.maintenance.key).and_then(|r| r.sealed_hash());
+        let what = "lecture d'un pack sauvegardé";
+        let name = pack_file_name(id);
+        let dir = self.store.shared(tenant.id)?;
+        let key = &tenant.maintenance.key;
+        let sealed_as_expected = |dir: &Folder| {
+            let Ok(file) = dir.file(&name) else {
+                return false;
+            };
+            let sealed = PackReader::open_file(file, dir.join(&name), key);
+            let sealed = sealed.and_then(|r| r.sealed_hash());
             sealed.is_ok_and(|h| h.is_some() && h.map(BlobHash) == pack.file_hash)
         };
-        let there = exists(&to)?;
         // Un même pack peut avoir deux versions : une instance restaurée l'a rempli autrement.
-        let same = there
-            && fs::metadata(&to).is_ok_and(|m| m.is_file() && m.len() == size)
-            && sealed_as_expected(&to);
+        let as_expected = |dir: &Folder| {
+            dir.file(&name)
+                .and_then(|f| f.metadata())
+                .is_ok_and(|m| m.len() == size)
+                && sealed_as_expected(dir)
+        };
+        let there = dir.exists(&name).ctx(what)?;
         let known = self.known.get(&(tenant.id, id)).cloned();
+        let mut same = there && as_expected(&dir);
+        let mut trusted = known.clone();
+        if let Some(known) = &known
+            && (!same || self.due.contains(&id))
+        {
+            if !self.refresh(tenant.id, known)? {
+                trusted = None;
+            }
+            // Refaite, elle est de nouveau celle qu'on attend.
+            same = as_expected(&dir);
+        }
         if same {
-            let reused = match known.clone() {
+            let reused = match trusted {
                 Some(known) => Some(known),
                 // Aucun manifeste lisible n'en répond : la relire avant de s'y fier.
-                None => match hash_pack(&to) {
+                None => match dir.file(&name).and_then(|f| hash_pack(&f)) {
                     Ok((whole, body)) if Some(body) == pack.file_hash => Some(PackEntry {
                         id,
                         size,
@@ -1512,8 +1388,10 @@ impl Run<'_> {
         self.store.require_space(size)?;
         let maintenance = &self.engine.shared().maintenance;
         let from = tenant.packs.path(id);
-        let mine = own.join(pack_file_name(id));
-        let copied = match copy_file(&from, &mine, None, &|| maintenance.is_stopping()) {
+        let from = File::open(&from).ctx(format!("lecture de {}", from.display()));
+        let copied =
+            from.and_then(|f| copy_file(f, own, &name, None, &|| maintenance.is_stopping()));
+        let copied = match copied {
             Ok(copied) => copied,
             Err(e) if is_absent(&e) => {
                 // Client supprimé : ce n'est pas un pack perdu.
@@ -1530,7 +1408,7 @@ impl Run<'_> {
             Err(e) => return Err(e),
         };
         let good =
-            copied.len == size && pack.file_hash == Some(copied.body) && sealed_as_expected(&mine);
+            copied.len == size && pack.file_hash == Some(copied.body) && sealed_as_expected(own);
         if !good {
             tracing::error!(tenant = %tenant.id, pack = %id, "pack abîmé copié tel quel");
             self.report.packs_damaged.push(id);
@@ -1544,16 +1422,21 @@ impl Run<'_> {
         };
 
         let shared = match &known {
-            _ if !there => true,
+            _ if !dir.exists(&name).ctx(what)? => true,
             // Rien ne dit lequel des deux est le moins abîmé. Identiques, un seul suffit.
-            _ if !good => hash_file(&to).is_ok_and(|(_, hash)| hash == copied.whole),
+            _ if !good => dir
+                .file(&name)
+                .and_then(hash_file)
+                .is_ok_and(|(_, hash)| hash == copied.whole),
             // Une autre version est citée comme bonne : la remplacer la perdrait.
             Some(known) => known.blake3 == Some(copied.whole),
             None => same || !self.unreadable,
         };
         if shared {
-            fs::rename(&mine, &to).ctx("mise en place d'un pack sauvegardé")?;
-            sync_dir(&dir)?;
+            self.fresh.insert(id);
+            own.rename(&name, &dir, &name)
+                .and_then(|()| dir.sync())
+                .ctx("mise en place d'un pack sauvegardé")?;
             entry.packs.push(PackEntry {
                 id,
                 size: copied.len,
@@ -1577,6 +1460,9 @@ pub(crate) fn is_full(e: &EngineError) -> bool {
             source.kind(),
             StorageFull | QuotaExceeded | ReadOnlyFilesystem
         ),
+        EngineError::Meta(arcmail_meta::Error::Sqlite(e)) => {
+            e.sqlite_error_code() == Some(ErrorCode::DiskFull)
+        }
         _ => false,
     }
 }

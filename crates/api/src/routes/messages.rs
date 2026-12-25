@@ -5,20 +5,15 @@ use crate::{
     error::{ApiError, ErrorBody},
     extract::{ApiJson, ApiPath, ApiQuery, Auth},
     files,
-    state::AppState,
+    state::{AppState, Reading, json_response},
 };
+use arcmail_control::Access;
 use arcmail_core::{AccountId, Address, ArchiveId, FolderId, MessageId, PartKind, TenantId};
 use arcmail_engine::{
     AttachmentKind, InstanceView, ListScope, MessageSummary, SearchCursor, SearchHit,
-    SearchRequest, SnippetSource, Sort,
+    SearchRequest, SnippetSource, Sort, TenantHandle,
 };
-use axum::{
-    Json,
-    body::Body,
-    extract::State,
-    http::header,
-    response::{IntoResponse, Response},
-};
+use axum::{body::Body, extract::State, response::Response};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -64,7 +59,9 @@ pub(crate) struct MessageRow {
     date: String,
     #[schema(format = DateTime)]
     sent_at: Option<String>,
+    /// Le début, mille octets au plus. L'objet entier est dans la fiche.
     subject: String,
+    /// Vingt au plus, comme `to`.
     from: Vec<Mailbox>,
     size: u64,
     has_attachments: bool,
@@ -91,7 +88,7 @@ impl From<MessageSummary> for MessageRow {
             size: m.size,
             has_attachments: m.has_attachments,
             flags: m.flags,
-            to: mailboxes(m.to.into_iter().take(20).collect()),
+            to: mailboxes(m.to),
             thread_key: m.thread_key,
             thread_count: m.thread_count,
         }
@@ -101,7 +98,8 @@ impl From<MessageSummary> for MessageRow {
 #[derive(Serialize, ToSchema)]
 pub(crate) struct MessagePage {
     pub(super) items: Vec<MessageRow>,
-    /// À repasser en `cursor` pour la page suivante. Absent : fin.
+    /// À repasser en `cursor` pour la page suivante. Absent : fin. Une page peut être plus courte que
+    /// `limit` sans être la dernière.
     pub(super) next: Option<String>,
 }
 
@@ -370,7 +368,7 @@ impl From<SearchHit> for Hit {
             score: h.score,
             subject: h.subject,
             from: mailboxes(h.from),
-            to: mailboxes(h.to.into_iter().take(20).collect()),
+            to: mailboxes(h.to),
             size: h.size,
             has_attachments: h.has_attachments,
             instances: h.instances.into_iter().map(Into::into).collect(),
@@ -402,7 +400,7 @@ async fn list_messages(
     auth: Auth,
     ApiPath((tenant, archive)): ApiPath<(TenantId, ArchiveId)>,
     ApiQuery(query): ApiQuery<ListQuery>,
-) -> Result<Json<MessagePage>, ApiError> {
+) -> Result<Response, ApiError> {
     let scope = match (query.folder, query.thread) {
         (None, None) => ListScope::Archive(archive),
         (Some(folder), None) => ListScope::Folder(archive, FolderId(folder)),
@@ -415,12 +413,12 @@ async fn list_messages(
         .transpose()
         .map_err(|_| ApiError::invalid("curseur refusé"))?;
     let limit = dto::limit(query.limit, 50, 1000);
-    app.tenant(auth.access, tenant, move |t, access| {
+    app.page(auth.access, tenant, move |t, access| {
         let page = t.list(access, &scope, cursor, limit)?;
-        Ok(Json(MessagePage {
+        Ok(MessagePage {
             next: page.next.map(|c| c.to_string()),
             items: page.items.into_iter().map(Into::into).collect(),
-        }))
+        })
     })
     .await
 }
@@ -432,8 +430,8 @@ async fn get_message(
     State(app): State<AppState>,
     auth: Auth,
     ApiPath((tenant, message)): ApiPath<(TenantId, MessageId)>,
-) -> Result<Json<MessageDetailView>, ApiError> {
-    app.tenant(auth.access, tenant, move |t, access| {
+) -> Result<Response, ApiError> {
+    let card = move |t: &TenantHandle, access: &Access| {
         let m = t.message(access, message)?;
         let info = m.info;
         let attachments = info
@@ -452,7 +450,7 @@ async fn get_message(
                 hash: p.hash.to_string(),
             })
             .collect();
-        Ok(Json(MessageDetailView {
+        let card = MessageDetailView {
             id: m.id.0,
             raw_hash: m.raw_hash.to_string(),
             size: m.size,
@@ -467,9 +465,14 @@ async fn get_message(
             thread_key: info.thread_key,
             attachments,
             instances: m.instances.into_iter().map(Into::into).collect(),
-        }))
-    })
-    .await
+        };
+        let json = serde_json::to_vec(&card).map_err(ApiError::internal)?;
+        Ok(((), json))
+    };
+    let ((), json) = app
+        .load(auth.access, tenant, message, Reading::Card, card)
+        .await?;
+    Ok(json_response(json))
 }
 
 /// Le message d'origine, à l'octet près.
@@ -483,9 +486,13 @@ async fn get_raw_message(
     ApiPath((tenant, message)): ApiPath<(TenantId, MessageId)>,
 ) -> Result<Response, ApiError> {
     let ((), raw) = app
-        .load(auth.access, tenant, move |t, access| {
-            Ok(((), t.raw_message(access, message)?))
-        })
+        .load(
+            auth.access,
+            tenant,
+            message,
+            Reading::Bytes,
+            move |t, access| Ok(((), t.raw_message(access, message)?)),
+        )
         .await?;
     let name = format!("message-{message}.eml");
     Ok(files::download(&name, "message/rfc822", Body::from(raw)))
@@ -498,15 +505,21 @@ async fn get_body_text(
     State(app): State<AppState>,
     auth: Auth,
     ApiPath((tenant, message)): ApiPath<(TenantId, MessageId)>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let ((), json) = app
-        .load(auth.access, tenant, move |t, access| {
-            let text = t.body_text(access, message)?;
-            let json = serde_json::to_vec(&BodyText { text }).map_err(ApiError::internal)?;
-            Ok(((), json))
-        })
+        .load(
+            auth.access,
+            tenant,
+            message,
+            Reading::Bytes,
+            move |t, access| {
+                let text = t.body_text(access, message)?;
+                let json = serde_json::to_vec(&BodyText { text }).map_err(ApiError::internal)?;
+                Ok(((), json))
+            },
+        )
         .await?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], json))
+    Ok(json_response(json))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -532,14 +545,20 @@ async fn get_attachment(
 ) -> Result<Response, ApiError> {
     let inline = query.inline == Some(1);
     let (info, data) = app
-        .load(auth.access, tenant, move |t, access| {
-            let found = if inline {
-                t.attachment_for_display(access, message, ordinal)?
-            } else {
-                t.attachment(access, message, ordinal)?
-            };
-            Ok((found.info, found.data))
-        })
+        .load(
+            auth.access,
+            tenant,
+            message,
+            Reading::Bytes,
+            move |t, access| {
+                let found = if inline {
+                    t.attachment_for_display(access, message, ordinal)?
+                } else {
+                    t.attachment(access, message, ordinal)?
+                };
+                Ok((found.info, found.data))
+            },
+        )
         .await?;
     let fallback = format!("piece-{ordinal}");
     let name = files::clean_name(info.filename.as_deref().unwrap_or(""), &fallback);
@@ -559,18 +578,18 @@ async fn search(
     auth: Auth,
     ApiPath(tenant): ApiPath<TenantId>,
     ApiJson(body): ApiJson<SearchBody>,
-) -> Result<Json<SearchResults>, ApiError> {
+) -> Result<Response, ApiError> {
     let request = body.into_request()?;
-    app.tenant(auth.access, tenant, move |t, access| {
+    app.page(auth.access, tenant, move |t, access| {
         let page = t.search(access, &request)?;
-        Ok(Json(SearchResults {
+        Ok(SearchResults {
             hits: page.hits.into_iter().map(Into::into).collect(),
             total: page.total,
             next: page.next.map(|c| c.to_string()),
             complete: page.complete,
             warning: (!page.complete)
                 .then_some("Index en cours de mise à jour : des résultats manquent peut-être."),
-        }))
+        })
     })
     .await
 }

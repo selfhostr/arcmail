@@ -14,6 +14,10 @@ updates:
     cooldown: { default-days: 7 }
     groups:
       web: { patterns: ["*"], update-types: [minor, patch] }
+    # openapi-typescript 7 a besoin de l'interface de TypeScript 5, que la 7 n'a plus : la CI passerait sans le voir,
+    # elle ne régénère pas les types.
+    ignore:
+      - { dependency-name: typescript, update-types: ["version-update:semver-major"] }
   - package-ecosystem: nuget
     directory: /outlook
     schedule: { interval: weekly, day: monday }

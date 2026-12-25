@@ -7,6 +7,17 @@ use mail_parser::{Charset, HeaderForm};
 /// Au-delà, la valeur d'un champ est coupée : aucun usage légitime n'en a besoin.
 const MAX_FIELD: usize = 1 << 20;
 const MAX_STRING: usize = 64 * 1024;
+/// Un message réel en a une centaine. Un en-tête d'un octet en coûte trente en mémoire.
+const MAX_FIELDS: usize = 10_000;
+/// Par champ (`To`, `Cc`…), toutes ses répétitions comprises. L'original garde la liste entière.
+const MAX_ADDRESSES: usize = 1000;
+/// Bien au-delà des 254 octets d'une adresse valable, et d'un nom.
+const MAX_ADDRESS_PART: usize = 1000;
+/// Octets gardés par champ, noms et adresses ensemble : mille adresses au plafond pèsent 2 Mo, que
+/// chaque lecture du dossier relit.
+const MAX_ADDRESS_BYTES: usize = 64 * 1024;
+/// La norme limite une ligne à 998 octets : aucun identifiant légitime n'est plus long.
+const MAX_ID: usize = 1000;
 const MAX_FILENAME: usize = 200;
 
 fn windows_1252(bytes: &[u8]) -> Cow<'_, str> {
@@ -58,7 +69,9 @@ impl<'a> Fields<'a> {
         let mut current: Option<(usize, usize, usize)> = None;
         let mut pos = 0;
         let mut push = |f: Option<(usize, usize, usize)>| {
-            if let Some((start, colon, end)) = f {
+            if let Some((start, colon, end)) = f
+                && fields.len() < MAX_FIELDS
+            {
                 let name = block.get(start..colon).unwrap_or_default().trim_ascii_end();
                 let value = block.get(colon + 1..end).unwrap_or_default();
                 fields.push((name, value.get(..MAX_FIELD).unwrap_or(value)));
@@ -114,20 +127,40 @@ pub(crate) fn unstructured(value: &[u8]) -> String {
     clean(parsed.value().as_text().unwrap_or_default())
 }
 
+/// Un expéditeur choisit combien d'adresses il écrit : sans plafond, quelques dizaines de Mo de
+/// `To: a,a,a…` en font des Go, à l'archivage puis à chaque lecture du dossier.
 pub(crate) fn addresses(value: &[u8], out: &mut Vec<arcmail_core::Address>) {
+    let size = |a: &arcmail_core::Address| a.name.as_ref().map_or(0, String::len) + a.address.len();
+    let mut left = MAX_ADDRESS_BYTES.saturating_sub(out.iter().map(size).sum());
+    if out.len() >= MAX_ADDRESSES || left == 0 {
+        return;
+    }
     let value = utf8_field(value);
     let parsed = HeaderForm::Addresses.parse(&value);
     let Some(list) = parsed.value().as_address() else {
         return;
     };
     for mailbox in list.mailboxes() {
-        let name = mailbox.name().map(clean).filter(|n| !n.is_empty());
-        let mut address = clean(mailbox.address().unwrap_or_default());
+        if out.len() >= MAX_ADDRESSES {
+            break;
+        }
+        let short = |s: &str| {
+            let mut s = clean(s);
+            truncate(&mut s, MAX_ADDRESS_PART);
+            s
+        };
+        let name = mailbox.name().map(short).filter(|n| !n.is_empty());
+        let mut address = short(mailbox.address().unwrap_or_default());
         if let Some((local, domain)) = address.rsplit_once('@') {
             address = format!("{local}@{}", domain.to_lowercase());
         }
         if name.is_some() || !address.is_empty() {
-            out.push(arcmail_core::Address { name, address });
+            let found = arcmail_core::Address { name, address };
+            let Some(rest) = left.checked_sub(size(&found)) else {
+                break;
+            };
+            left = rest;
+            out.push(found);
         }
     }
 }
@@ -137,7 +170,8 @@ pub(crate) fn message_ids(value: &[u8], out: &mut Vec<String>) {
     let value = utf8_field(value);
     let parsed = HeaderForm::MessageIds.parse(&value);
     let mut add = |id: &str| {
-        let id = clean(id);
+        let mut id = clean(id);
+        truncate(&mut id, MAX_ID);
         if !id.is_empty() && out.len() < MAX_IDS {
             out.push(id);
         }
@@ -161,13 +195,14 @@ pub(crate) fn date(value: &[u8]) -> Option<i64> {
 
 pub(crate) fn content_id(value: &[u8]) -> Option<String> {
     let value = undeclared(value);
-    let id = clean(
+    let mut id = clean(
         value
             .trim()
             .trim_start_matches('<')
             .trim_end_matches('>')
             .trim(),
     );
+    truncate(&mut id, MAX_ID);
     (!id.is_empty()).then_some(id)
 }
 

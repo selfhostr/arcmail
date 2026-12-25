@@ -28,6 +28,7 @@ fn shared() -> (Fixture, ArchiveId, ArchiveId, IngestBatch, IngestBatch) {
     ];
     let mut first = batch(a, "INBOX", NOW, &mails);
     first.failures = vec![NewFailure {
+        archived: false,
         origin: imap(1, 9),
         reason: "x".into(),
     }];
@@ -39,6 +40,49 @@ fn shared() -> (Fixture, ArchiveId, ArchiveId, IngestBatch, IngestBatch) {
     let second = batch(b, "INBOX", NOW, &mails);
     f.db.ingest_batch(&second).unwrap();
     (f, a, b, first, second)
+}
+
+/// `n` mails de neuf mille pièces, qui ne sont pas rangées à part.
+pub(super) fn crowded(archive: ArchiveId, n: u32) -> IngestBatch {
+    let mails: Vec<_> = (1..=n)
+        .map(|i| (imap(1, i), mail(&format!("lourd{i}"))))
+        .collect();
+    let mut b = batch(archive, "INBOX", NOW, &mails);
+    for m in &mut b.messages {
+        if let crate::MessageContent::New(c) = &mut m.content {
+            c.info.parts = (0..9000)
+                .map(|ordinal| arcmail_core::PartInfo {
+                    ordinal,
+                    kind: arcmail_core::PartKind::Attachment,
+                    filename: None,
+                    content_type: "application/x".into(),
+                    content_id: None,
+                    size: 1,
+                    hash: BlobHash::of(b"x"),
+                })
+                .collect();
+        }
+    }
+    b
+}
+
+/// Une transaction n'efface pas plus de pièces qu'elle ne peut en finir vite : du courrier attend.
+#[test]
+fn a_purge_step_is_bounded_by_what_it_erases() {
+    let f = fixture();
+    f.db.set_retention_policy(NO_RETENTION, 0, &[]).unwrap();
+    let a = f.archive("a");
+    f.db.ingest_batch(&crowded(a, 7)).unwrap();
+    f.db.mark_archive_deleted(a, 0, NOW, &[]).unwrap();
+    let mut removed = Vec::new();
+    while !removed.last().is_some_and(|(_, done)| *done) {
+        let r = f.db.purge_step(500, &[]).unwrap();
+        removed.push((r.removed_instances, r.done));
+    }
+    let counts: Vec<_> = removed.iter().map(|(n, _)| *n).collect();
+    assert_eq!(counts, [3, 3, 1]);
+    assert_eq!(f.db.archive(a).unwrap().state, ArchiveState::Purged);
+    f.clean();
 }
 
 #[test]

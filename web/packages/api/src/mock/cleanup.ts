@@ -73,6 +73,7 @@ export function preview(rules: Schemas['CleanupRules']): Schemas['CleanupPreview
       kept: { recent: 31 },
     },
     { path: ['Brouillons'], count: 0, bytes: 0, oldest: null, newest: null, kept: { draft: 4 } },
+    { path: ['Public', 'Factures'], count: 0, bytes: 0, oldest: null, newest: null, kept: { shared: 2310 } },
   ];
   return {
     id: crypto.randomUUID(),

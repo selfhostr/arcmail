@@ -152,3 +152,46 @@ async fn size_mismatches_are_acknowledged_with_the_count_seen() {
         (409, "conflict")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_emptied_folder_waits_for_the_administrator() {
+    let world = World::new().await;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().to_str().unwrap().to_owned();
+    let mut body = settings(&world).await;
+    body["backup"]["destination"] = json!(path);
+    assert_eq!(put(&world, &body).await.0, 200);
+    let root = arcmail_control::Access::local_operator();
+    world.engine.backup(&root, folder.path()).unwrap();
+    for entry in std::fs::read_dir(folder.path()).unwrap() {
+        let entry = entry.unwrap().path();
+        if entry.is_dir() {
+            std::fs::remove_dir_all(entry).unwrap();
+        } else {
+            std::fs::remove_file(entry).unwrap();
+        }
+    }
+    world.engine.backup(&root, folder.path()).unwrap_err();
+    let status = world.get("/api/v1/backup", "root").await.value();
+    assert_eq!(
+        status["held"],
+        json!({ "reason": "emptied", "destination": path })
+    );
+    let alerts = world.get("/api/v1/alerts", "root").await.value();
+    let alerts = alerts.as_array().unwrap();
+    assert!(
+        alerts.iter().any(|a| a["kind"] == "backup_held"),
+        "{alerts:?}"
+    );
+
+    let resume = async |destination: &str| {
+        let body = json!({ "destination": destination });
+        let reply = world.json("POST", "/api/v1/backup/resume", "root", &body);
+        reply.await.status.as_u16()
+    };
+    assert_eq!(resume("/ailleurs").await, 422);
+    assert_eq!(resume(&path).await, 204);
+    let status = world.get("/api/v1/backup", "root").await.value();
+    assert_eq!(status["held"], Value::Null);
+    world.engine.backup(&root, folder.path()).unwrap();
+}

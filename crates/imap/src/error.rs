@@ -3,6 +3,12 @@
 pub enum ImapError {
     #[error("configuration : {0}")]
     Config(String),
+    /// L'adresse du serveur est fermée. Dit qui l'ouvre et où, pas ce qui s'y trouve.
+    #[error(
+        "adresse non autorisée : l'administrateur de l'instance l'ajoute dans Réglages, « Réseaux \
+         autorisés »"
+    )]
+    AddressRefused,
     #[error("DNS : {0}")]
     Dns(String),
     #[error("connexion : {0}")]

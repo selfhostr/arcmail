@@ -1,6 +1,7 @@
 # Liste d'autorisation : la construction ne reçoit que le code. Ni .git, ni .worktrees, ni target,
 # ni données, ni secrets.
 *
+!LICENSE
 !Cargo.toml
 !Cargo.lock
 !.cargo/config.toml

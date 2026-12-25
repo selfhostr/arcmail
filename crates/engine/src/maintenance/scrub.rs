@@ -18,7 +18,7 @@ use crate::{
 };
 use arcmail_core::{BlobHash, BlobLocation, MessageId, PackId, TenantId, Timestamp};
 use arcmail_journal::ReplacedJournal;
-use arcmail_meta::{Pack, PackBlob};
+use arcmail_meta::{Pack, PackBlob, WipePass};
 use arcmail_store::{BlockCache, PackReader, StoreError};
 use serde::Serialize;
 use std::{
@@ -36,6 +36,8 @@ const MAX_PROBLEMS: usize = 1000;
 /// WAL au-delà duquel le contrôle de la base s'arrête : tant qu'il lit, rien ne peut y être reporté, et
 /// un gros archivage remplirait le disque.
 const MAX_WAL: u64 = 4 << 30;
+/// Pages de la base nettoyées par transaction (4 Mo) : une suppression n'attend pas plus.
+const WIPE_PAGES: u32 = 1000;
 /// Un fichier plus jeune peut être en cours de création.
 const YOUNG: Duration = Duration::from_secs(600);
 
@@ -133,15 +135,21 @@ pub(crate) struct Expected<'a> {
 }
 
 /// Relit un pack en entier et le compare à la base. Une erreur ici vient de la machine, pas du
-/// pack.
+/// pack. `path` ne sert qu'aux messages.
 pub(crate) fn check_pack(
+    file: std::io::Result<fs::File>,
     path: &std::path::Path,
     key: &arcmail_store::TenantKey,
     expected: &Expected<'_>,
 ) -> Result<PackCheck> {
     let mut problems = Vec::new();
     let everything = || expected.cited.iter().map(|(h, _)| *h).collect();
-    let reader = match PackReader::open(path, key) {
+    let len = file
+        .as_ref()
+        .ok()
+        .and_then(|f| Some(f.metadata().ok()?.len()));
+    let reader = file.map_err(StoreError::Io);
+    let reader = match reader.and_then(|f| PackReader::open_file(f, path, key)) {
         Ok(reader) => reader,
         Err(StoreError::Io(e)) if e.kind() == ErrorKind::NotFound => {
             problems.push("fichier absent".into());
@@ -161,8 +169,7 @@ pub(crate) fn check_pack(
         }
     };
     if expected.sealed {
-        let len = fs::metadata(path).ctx("lecture d'un pack")?.len();
-        if len != expected.size {
+        if let Some(len) = len.filter(|len| *len != expected.size) {
             problems.push(format!("{len} octets au lieu de {}", expected.size));
         }
         let report = reader.verify()?;
@@ -316,7 +323,13 @@ impl Tenant {
             cited: &cited,
         };
         self.faults().hit("scrub.before_read")?;
-        let check = check_pack(&self.packs.path(pack.id), &self.maintenance.key, &expected)?;
+        let path = self.packs.path(pack.id);
+        let check = check_pack(
+            fs::File::open(&path),
+            &path,
+            &self.maintenance.key,
+            &expected,
+        )?;
 
         let _op = self.enter()?;
         let now = self.now();
@@ -377,6 +390,32 @@ impl Tenant {
         Ok(finding.map(|f| (f, lost)))
     }
 
+    /// Une fois par base : efface ce que des suppressions d'une version d'avant y ont laissé de lisible.
+    /// Arrêté avant la fin, le passage suivant reprend.
+    fn wipe_leftovers(&self, pace: &mut Pace<'_>) -> Result<()> {
+        if !self.meta.wipe_due()? {
+            return Ok(());
+        }
+        let mut pass = WipePass::default();
+        loop {
+            if !pace.more()? {
+                return Ok(());
+            }
+            let _op = self.enter()?;
+            if self.meta.wipe_step(&mut pass, WIPE_PAGES, self.now())? {
+                break;
+            }
+        }
+        let WipePass {
+            rewritten, skipped, ..
+        } = pass;
+        if skipped > 0 {
+            tracing::warn!(tenant = %self.id, skipped, "pages de la base laissées telles quelles");
+        }
+        tracing::info!(tenant = %self.id, rewritten, "restes de suppressions effacés de la base");
+        Ok(())
+    }
+
     pub(crate) fn scrub_task(
         &self,
         settings: &MaintenanceSettings,
@@ -388,6 +427,11 @@ impl Tenant {
             BaseCheck::Earlier(at) => (Vec::new(), Some(at)),
             BaseCheck::Stopped => (Vec::new(), None),
         };
+        // Seulement sur une base trouvée saine à l'instant : un contrôle d'avant ne dit rien d'un dégât
+        // arrivé depuis.
+        if database.is_empty() && database_checked_at == Some(started_at) {
+            self.wipe_leftovers(pace)?;
+        }
         let journal = self.scrub_journal()?;
         let mut packs = PacksPart::default();
         self.compare_folder(&mut packs)?;

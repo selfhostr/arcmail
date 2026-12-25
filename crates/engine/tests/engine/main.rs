@@ -10,6 +10,7 @@ mod concurrent;
 mod crash;
 mod disk;
 mod expiry;
+mod heavy;
 mod manage;
 mod model;
 mod purge;

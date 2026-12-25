@@ -20,6 +20,8 @@ const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(300);
 /// Pause entre deux pas de purge quand un lot est en cours d'archivage.
 const PURGE_YIELD: Duration = Duration::from_millis(200);
+/// Entre deux regards sur des textes extraits qui attendent un lot.
+const TEXT_CHECK: Duration = Duration::from_secs(2);
 /// Réveil de sécurité : tout changement réveille déjà la boucle concernée.
 const IDLE: Duration = Duration::from_secs(600);
 
@@ -93,6 +95,9 @@ async fn run(tenant: Arc<Tenant>, chore: Chore, stop: CancellationToken) {
                 None => tokio::select! {
                     () = tenant.woken(chore) => tokio::time::sleep(settle(chore)).await,
                     () = tokio::time::sleep(idle) => {}
+                    // Une pièce longue ne réveille personne avant sa fin.
+                    () = tokio::time::sleep(TEXT_CHECK),
+                        if chore == Chore::Index && tenant.index.is_waiting() => {}
                 },
             }
         };
@@ -259,6 +264,7 @@ impl Tenant {
                 | Err(
                     EngineError::SyncAlreadyRunning
                     | EngineError::SyncBlocked
+                    | EngineError::TooManyTries { .. }
                     | EngineError::Invalid(_),
                 ) => {}
                 Err(e) => return Err(e),

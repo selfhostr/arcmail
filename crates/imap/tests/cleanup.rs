@@ -5,13 +5,14 @@
 
 mod common;
 
+use arcmail_core::BlobHash;
 use arcmail_imap::{
     CancelToken, CleanupError, CleanupSession, FolderInfo, ImapConfig, ImapError, Outcome,
     ServerMessage,
 };
 use common::{
     config,
-    server::{Act, DATE, Folder, PASSWORD, Server, State},
+    server::{Act, Bad, DATE, Folder, PASSWORD, Server, State},
 };
 use std::{
     path::Path,
@@ -149,6 +150,100 @@ async fn without_uidplus_nothing_is_even_opened() {
     );
 }
 
+fn own(folders: &[FolderInfo]) -> Vec<String> {
+    let own = folders.iter().filter(|f| f.personal);
+    own.map(|f| f.path.0.join("/")).collect()
+}
+
+/// `LIST` rend aussi les dossiers publics et ceux des autres. Rien n'y est jamais supprimé, même si
+/// l'appelant le demande ; nos drapeaux, eux, peuvent toujours en être retirés.
+#[tokio::test]
+async fn folders_of_others_are_known_and_never_emptied() {
+    let names = ["Clients", "Public/Factures", "Shared/Direction", "Commun"];
+    let start = async |capabilities: &str, setup: fn(&mut State)| {
+        let server = Server::start(|s| {
+            mailbox(s);
+            s.capabilities = Some(format!("{CAPABILITIES} {capabilities}"));
+            for name in names {
+                s.put(name, "Message-ID: <9@a>\r\n\r\nx", DATE, "");
+            }
+            setup(s);
+        })
+        .await;
+        let mut session = connect(&config(server.port, PASSWORD)).await.unwrap();
+        let folders = session.folders().await.unwrap();
+        (server, session, folders)
+    };
+    let announced: fn(&mut State) = |s| {
+        s.namespaces =
+            Some(r#"(("" "/")) (("Shared/" "/")) (("Public/" "/")("Commun" NIL))"#.into())
+    };
+    let (server, mut session, folders) = start("NAMESPACE", announced).await;
+    assert_eq!(own(&folders), ["INBOX", "Envoyés", "Clients"]);
+    let shared = folders.iter().find(|f| f.path.0[0] == "Commun").unwrap();
+    assert_eq!(session.count(shared).await.unwrap(), 1);
+    session.select(shared, 7).await.unwrap();
+    let found = session.inspect(&[1]).await.unwrap();
+    let out = session.delete(&found, &|| true).await;
+    assert_eq!((out.left.as_slice(), out.gone.len()), (&[1][..], 0));
+    assert!(matches!(out.trouble, Some(CleanupError::Refused(_))));
+    assert!(!server.commands().iter().any(|c| c.contains("+FLAGS")));
+    server.with(|s| s.folder("Commun").messages.get_mut(&1).unwrap().flags = "\\Deleted".into());
+    assert_eq!(session.withdraw(&[1]).await.left, [1]);
+    assert_eq!(
+        server.with(|s| s.folder("Commun").messages[&1].flags.clone()),
+        ""
+    );
+
+    // Sans annonce, les noms usuels sont écartés. « Commun » n'en est pas un. Une annonce refusée, illisible
+    // ou double ne laisse que la boîte de réception.
+    let usual = ["INBOX", "Envoyés", "Clients", "Commun"].as_slice();
+    for (capabilities, setup, expected) in [
+        ("", (|_| {}) as fn(&mut State), usual),
+        ("NAMESPACE", |_| {}, &usual[..1]),
+        (
+            "NAMESPACE",
+            |s| s.namespaces = Some("((".into()),
+            &usual[..1],
+        ),
+        (
+            "NAMESPACE",
+            |s| s.namespaces = Some("NIL NIL NIL\r\n* NAMESPACE ((\"\" \"/\")) NIL NIL".into()),
+            &usual[..1],
+        ),
+        (
+            "NAMESPACE",
+            |s| s.namespaces = Some(r#"(("" "/")) NIL NIL"#.into()),
+            usual,
+        ),
+    ] {
+        let (_, _, folders) = start(capabilities, setup).await;
+        assert_eq!(own(&folders), expected, "{capabilities}");
+    }
+
+    // Nos droits départagent ce que les noms ne disent pas, si le serveur s'y tient pour INBOX.
+    let rights = |inbox: Option<&str>, others: &[(&str, &str)]| {
+        let inbox = inbox.map(|r| ("INBOX", r));
+        let all = inbox.iter().chain(others);
+        all.map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let owner = "lrswipkxtecda";
+    let cases: [(Option<&str>, &[&str]); 4] = [
+        (Some(owner), &["INBOX", "Envoyés"]),
+        // « Clients » refuse de répondre, « Commun » se lit et s'efface sans s'administrer.
+        (Some("lrswite"), &["INBOX", "Envoyés", "Clients", "Commun"]),
+        (Some(""), &["INBOX", "Envoyés", "Clients", "Commun"]),
+        (None, &["INBOX", "Envoyés", "Clients", "Commun"]),
+    ];
+    for (inbox, expected) in cases {
+        let (server, mut session, _) = start("ACL", |_| {}).await;
+        server.with(|s| s.rights = rights(inbox, &[("Envoyés", owner), ("Commun", "lrswite")]));
+        let folders = session.folders().await.unwrap();
+        assert_eq!(own(&folders), expected, "{inbox:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_survey_changes_nothing() {
     let server = Server::start(|s| {
@@ -180,6 +275,7 @@ async fn a_survey_changes_nothing() {
         internal_date: Some(1_767_344_400),
         flags: vec!["\\Seen".into(), "Perso".into()],
         message_id: None,
+        content: None,
     };
     assert_eq!(survey.messages.last(), Some(&last));
     assert!(survey.messages[3].has_flag("\\deleted"));
@@ -188,6 +284,39 @@ async fn a_survey_changes_nothing() {
     for write in ["SELECT", "STORE", "EXPUNGE", "CLOSE", "BODY[]"] {
         assert!(!commands.iter().any(|c| c.contains(write)), "{write}");
     }
+}
+
+/// Juste avant de supprimer, le contenu entier est relu. Ce que le serveur ne rend pas se dit.
+#[tokio::test]
+async fn the_whole_content_is_read_back() {
+    let server = Server::start(|s| {
+        mailbox(s);
+        // Plus gros qu'un groupe à lui seul.
+        s.put("INBOX", vec![b'x'; 9 << 20], DATE, "");
+        s.bad = [(2, Bad::Refuse), (3, Bad::Nil), (4, Bad::Zeroed)].into();
+    })
+    .await;
+    let before = flags(&server);
+    let (mut session, inbox) = open(&server).await.unwrap();
+    session.select(&inbox, 7).await.unwrap();
+    let mut found = session.inspect(&[1, 2, 3, 4, 5, 6]).await.unwrap();
+    assert!(found.iter().all(|m| m.content.is_none()));
+    session.read_back(&mut found).await.unwrap();
+    let bodies = server.with(|s| s.folder("INBOX").messages.clone());
+    for m in &found {
+        let same = m.content == Some(BlobHash::of(&bodies[&m.uid].body));
+        assert_eq!(same, [1, 5, 6].contains(&m.uid), "{}", m.uid);
+        // Un contenu à octets nuls est abîmé : il ne vaut pas mieux qu'un refus.
+        assert_eq!(m.content.is_none(), [2, 3, 4].contains(&m.uid), "{}", m.uid);
+    }
+    // Relire ne marque rien comme lu.
+    assert_eq!(flags(&server), before);
+
+    // Un contenu pour un message que personne n'a demandé : plus rien n'est sûr.
+    let stray = |_: &mut Vec<Folder>| Act::With("* 5 FETCH (UID 5 BODY[] {1}\r\nx)\r\n".into());
+    server.with(|s| s.hook = Some(on("UID FETCH", 1, stray)));
+    let end = session.read_back(&mut found[..1]).await;
+    assert!(matches!(end, Err(CleanupError::Inconsistent(_))), "{end:?}");
 }
 
 #[tokio::test]

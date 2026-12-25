@@ -92,6 +92,8 @@ export function printDocument(title: string, header: PrintHeader, origin = windo
   const body = `<section>${head(header)}<div class="clip"><div class="mail"></div></div></section>`;
   return [
     '<!doctype html><html lang="fr"><head><meta charset="utf-8">',
+    // L'en-tête de la page ne vaut pas pour ce cadre : Firefox résoudrait chaque lien, et l'expéditeur le verrait.
+    '<meta http-equiv="x-dns-prefetch-control" content="off">',
     `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; font-src 'self' ${origin}; img-src data:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">`,
     `<title>${escapeHtml(title)}</title>`,
     `<style>${PRINT_CSS}</style>`,

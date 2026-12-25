@@ -11,6 +11,7 @@ use crate::{
     cleanup::{OnlyCopyScope, require_confirmed},
     clock::deletion_time,
     contents::delete_message,
+    expiry::reread_expired,
     outbox::{IndexReason, NewEvent, enqueue, push_events},
 };
 use arcmail_core::{AccountId, ArchiveId, MessageId, Timestamp};
@@ -235,15 +236,35 @@ fn check_account(conn: &Connection, account: AccountId, now: Timestamp) -> Resul
     Ok(all)
 }
 
-/// Retire les présences d'une archive en cours de purge. `None` : une écriture urgente attend, tout
-/// est à annuler.
+/// Pièces effacées par transaction : une seule, avec cinq cents mails de cent mille pièces, tenait
+/// l'écriture des minutes, et recommençait au premier courrier arrivé.
+const MAX_REMOVED_PARTS: u64 = 20_000;
+
+/// Compte les pièces d'une suppression en préparation.
+#[derive(Default)]
+pub(crate) struct Weight(u64);
+
+impl Weight {
+    /// Ajoute ce message. Vrai quand il n'en faut plus d'autre.
+    pub fn add(&mut self, conn: &Connection, message: i64) -> Result<bool> {
+        let parts: u64 = conn
+            .prepare_cached("SELECT COUNT(*) FROM message_parts WHERE message_id = ?1")?
+            .query_row([message], |r| r.get(0))?;
+        self.0 += parts;
+        Ok(self.0 >= MAX_REMOVED_PARTS)
+    }
+}
+
+/// Retire les présences d'une archive en cours de purge : combien, et vrai s'il peut en rester.
+/// `None` : une écriture urgente attend, tout est à annuler.
 fn purge_instances(
     conn: &Connection,
     archive: ArchiveId,
     limit: u32,
     report: &mut PurgeReport,
     must_yield: impl Fn() -> bool,
-) -> Result<Option<u32>> {
+) -> Result<Option<(u32, bool)>> {
+    let (mut weight, mut full) = (Weight::default(), false);
     let mut stmt = conn.prepare_cached(
         "SELECT i.id, i.message_id, m.raw_size FROM instances i \
          JOIN messages m ON m.id = i.message_id WHERE i.archive_id = ?1 LIMIT ?2",
@@ -260,8 +281,13 @@ fn purge_instances(
             message: r.get(1)?,
             size: r.get(2)?,
         });
+        if weight.add(conn, r.get(1)?)? {
+            full = true;
+            break;
+        }
     }
-    remove_instances(conn, archive, &rows, report, must_yield)
+    let removed = remove_instances(conn, archive, &rows, report, must_yield)?;
+    Ok(removed.map(|n| (n, full || n >= limit)))
 }
 
 /// Une présence à retirer.
@@ -388,6 +414,12 @@ impl MetaDb {
                 params![archive, account, clean(reason), now],
             )?;
             let id = tx.last_insert_rowid();
+            // Sous gel, un vieux mail supprimé pour son âge s'archive de nouveau.
+            match (archive, account) {
+                (Some(a), _) => reread_expired(tx, "a.id = ?1", a)?,
+                (_, Some(a)) => reread_expired(tx, "a.account_id = ?1", a)?,
+                _ => reread_expired(tx, "?1 = 0", 0)?,
+            }
             push_events(tx, Some(id), events)?;
             Ok(id)
         })
@@ -496,12 +528,12 @@ impl MetaDb {
                 return Ok(Some(report));
             };
             let mut left = limit;
-            let Some(removed) =
+            let Some((removed, more)) =
                 purge_instances(tx, archive, left, &mut report, || self.must_yield())?
             else {
                 return Ok(None);
             };
-            left -= removed;
+            left = if more { 0 } else { left - removed };
             if left > 0 {
                 let n = tx.execute(
                     "DELETE FROM failures WHERE id IN \

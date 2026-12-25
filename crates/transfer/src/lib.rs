@@ -17,7 +17,10 @@ mod walk;
 
 pub use bundle::{Bundle, BundleError, UnpackError, UnpackLimits, Unpacked, unpack};
 pub use eml::import_eml_tree;
-pub use export::{ExportMessage, ExportReport, export_eml_tree, export_maildir, export_mbox};
+pub use export::{
+    ExportMessage, ExportReport, ZipLayout, export_eml_tree, export_maildir, export_mbox,
+    export_zip,
+};
 pub use import::{
     CancelFlag, ImportError, ImportOptions, ImportReport, MboxOptions, ParseResumeError, Problem,
     Progress, ResumePoint, Unescape,

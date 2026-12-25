@@ -3,6 +3,7 @@
 import { api, errorMessage, type Schemas } from '@arcmail/api';
 import {
   copyText,
+  InfoTip,
   LoadError,
   RowMenu,
   SkeletonRows,
@@ -52,8 +53,21 @@ export function backupLines(
       detail: backup.detail ?? alerts.find((a) => a.kind === 'backup_failed')?.message,
     });
   }
+  // Publiée, mais il y manque quelque chose : la dernière réussie, plus bas, est plus ancienne.
+  if (backup.outcome === 'partial' && backup.last_finished_at && !backup.running_since) {
+    lines.push({
+      id: 'partial',
+      date: dayTime(backup.last_finished_at),
+      tone: 'warn',
+      state: s.incomplete,
+      detail: backup.missing.length
+        ? t.missing(backup.missing.map((m) => m.name).join(', '))
+        : (backup.detail ?? null),
+      restore: true,
+    });
+  }
   if (backup.last_success_at) {
-    const incomplete = backup.missing.length > 0;
+    const incomplete = backup.missing.length > 0 && backup.outcome !== 'partial';
     const late = alerts.some((a) => a.kind === 'backup_late');
     lines.push({
       id: 'last',
@@ -176,6 +190,7 @@ export function Backups() {
               </tbody>
             </table>
           )}
+          <Copies copies={backup.data.copies} />
         </>
       )}
       {commands && (
@@ -190,6 +205,40 @@ export function Backups() {
         </Window>
       )}
     </section>
+  );
+}
+
+/** Ce qui s'est abîmé sur le support : rien n'est dit tant que tout y est sain. */
+function Copies({ copies }: { copies: Schemas['BackupCopies'] }) {
+  const worn = copies.damaged_snapshots;
+  if (worn.length > 0) {
+    return (
+      <div className={css.line}>
+        <span className={css.dot} data-tone="warn" aria-hidden="true" />
+        <span className={css.text}>
+          <span className={css.label}>{t.snapshotsDamaged(worn.length)}</span>
+          <span className={css.sub}>{t.snapshotsDamagedLine(worn.join(', '))}</span>
+        </span>
+      </div>
+    );
+  }
+  if (copies.damaged > 0) {
+    return (
+      <div className={css.line}>
+        <span className={css.dot} data-tone="warn" aria-hidden="true" />
+        <span className={css.text}>
+          <span className={css.label}>{t.copiesDamaged(copies.damaged)}</span>
+          <span className={css.sub}>{t.copiesDamagedLine}</span>
+        </span>
+      </div>
+    );
+  }
+  if (copies.repaired === 0 || !copies.last_repair) return null;
+  return (
+    <p className={css.figure}>
+      {t.copiesRepaired(copies.repaired, dayTime(copies.last_repair))}
+      <InfoTip label={t.copiesTip}>{t.copiesTipLine}</InfoTip>
+    </p>
   );
 }
 

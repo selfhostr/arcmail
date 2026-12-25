@@ -22,7 +22,14 @@ services:
     pids_limit: 2048
     # Laisse finir les requêtes en cours puis fermer le moteur.
     stop_grace_period: 60s
+    # Seuls les volumes et /tmp s'écrivent.
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777,noexec,nosuid,nodev
     cap_drop: [ALL]
+    # Un vidage mémoire contiendrait les clés.
+    ulimits:
+      core: 0
     security_opt:
       - no-new-privileges:true
 

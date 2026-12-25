@@ -3,14 +3,14 @@
 
 use crate::{
     client::encode,
-    error::{CliError, REFUSED, Result},
+    error::{CliError, FAILURE, OK, PARTIAL, REFUSED, Result},
     output::{clean, field, list, pairs},
     remote::{Global, confirm, show},
     server::{DataDir, absolute, existing},
 };
 use arcmail_control::{Access, MasterKeySource};
 use arcmail_core::TenantId;
-use arcmail_engine::{Engine, EngineConfig, RestoreReport};
+use arcmail_engine::{Engine, EngineConfig, RestoreReport, TenantCheck};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use std::{
@@ -51,6 +51,9 @@ pub enum RefusedCommand {
         /// Autre dossier de sauvegarde que celui des réglages.
         #[arg(long, requires = "data_dir", value_parser = absolute)]
         from: Option<PathBuf>,
+        /// Remettre tout ce qui est sain malgré un dégât de la sauvegarde. Ce qui manque est nommé.
+        #[arg(long)]
+        accept_damage: bool,
     },
 }
 
@@ -111,23 +114,29 @@ pub fn refused(global: &Global, command: RefusedCommand) -> Result {
             snapshot,
             data_dir: Some(dir),
             from,
+            accept_damage,
         } => {
             let report = restore_here(
                 &tenant,
                 snapshot.as_deref(),
                 &DataDir { data_dir: dir },
                 from,
+                accept_damage,
             )?;
-            show(global, &report, print_restored)
+            show(global, &report, print_restored)?;
+            Ok(exit_of(&report))
         }
         RefusedCommand::Restore {
-            tenant, snapshot, ..
+            tenant,
+            snapshot,
+            accept_damage,
+            ..
         } => {
             let path = format!("/tenants/{}/restore", encode(&tenant));
-            let report = global
-                .client()?
-                .post(&path, &json!({ "snapshot": snapshot }))?;
-            show(global, &report, print_restored)
+            let body = json!({ "snapshot": snapshot, "accept_damage": accept_damage });
+            let report = global.client()?.post(&path, &body)?;
+            show(global, &report, print_restored)?;
+            Ok(exit_of(&report))
         }
     }
 }
@@ -161,6 +170,7 @@ fn restore_here(
     snapshot: Option<&str>,
     data: &DataDir,
     from: Option<PathBuf>,
+    accept_damage: bool,
 ) -> Result<Value> {
     let tenant: TenantId = tenant
         .parse()
@@ -173,30 +183,89 @@ fn restore_here(
         Some(from) => Some(from),
         None => engine.maintenance_settings(&access)?.backup.destination,
     };
-    let result = source.map(|s| engine.restore_tenant(&access, tenant, &s, snapshot));
+    let result = source
+        .map(|s| engine.restore_tenant_accepting(&access, tenant, &s, snapshot, accept_damage));
     tokio::runtime::Runtime::new()?.block_on(engine.shutdown());
     let report = result.ok_or_else(|| CliError::usage("aucune sauvegarde réglée : --from"))??;
+    for line in touched_lines(&report.check) {
+        eprintln!("{line}");
+    }
+    if let Some(list) = &report.touched_list {
+        eprintln!("Liste entière : {}", list.display());
+    }
+    let verdict = report.verdict();
     let mut value = serde_json::to_value(&report).map_err(CliError::failure)?;
+    value["verdict"] = serde_json::to_value(verdict).map_err(CliError::failure)?;
     // Mêmes champs que la réponse du serveur.
     value["created_at"] = json!(date(report.created_at));
     value["messages"] = json!(report.check.messages);
     let mut problems = report.check.problems;
     problems.extend(report.check.known_problems);
+    problems.extend(report.check.accepted_problems);
     value["problems"] = json!(problems);
     Ok(value)
+}
+
+/// Messages nommés à l'écran ; la liste entière est dans un fichier.
+const SHOWN: usize = 20;
+
+/// Les messages qu'un dégât a touchés.
+pub fn touched_lines(check: &TenantCheck) -> Vec<String> {
+    let count = check.damaged_message_count;
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "    {count} message(s) touché(s), qui ne se relisent pas en entier :"
+    )];
+    for m in check.touched.iter().take(SHOWN) {
+        lines.push(format!(
+            "      {}  {}  « {} »  ({} / {})",
+            date(m.date),
+            clean(&m.from),
+            clean(&m.subject),
+            clean(&m.archive),
+            clean(&m.folder)
+        ));
+    }
+    let shown = u64::try_from(SHOWN).unwrap_or(u64::MAX);
+    if count > shown {
+        lines.push(format!("      et {} de plus", count - shown));
+    }
+    lines
 }
 
 fn statement(loss: &Value) -> String {
     clean(loss["statement"].as_str().unwrap_or_default())
 }
 
+/// Le verdict vient du serveur, ou d'ici : le code est le même.
+fn exit_of(report: &Value) -> u8 {
+    match report["verdict"]["outcome"].as_str() {
+        Some("incomplete") => PARTIAL,
+        Some("damaged") => FAILURE,
+        _ => OK,
+    }
+}
+
 fn print_restored(report: &Value) {
+    if let Some(label) = report["verdict"]["label"].as_str() {
+        println!("Client remis : {}", clean(label));
+        for reason in report["verdict"]["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            println!("  {}", clean(reason.as_str().unwrap_or_default()));
+        }
+    }
     pairs(
         report,
         &[
             ("Sauvegarde", "snapshot"),
             ("Faite le", "created_at"),
             ("Messages", "messages"),
+            ("Messages touchés", "damaged_message_count"),
             ("Ancien dossier", "set_aside"),
         ],
     );
@@ -215,7 +284,7 @@ fn date(at: i64) -> String {
 pub fn print_earlier(report: &RestoreReport) -> io::Result<()> {
     use io::Write;
     let mut out = io::stderr().lock();
-    for copy in &report.earlier {
+    for copy in &report.check.earlier {
         writeln!(
             out,
             "client {} : repris de la sauvegarde {} du {}, son courrier d'après y manque",
@@ -227,6 +296,35 @@ pub fn print_earlier(report: &RestoreReport) -> io::Result<()> {
             writeln!(out, "  écartée : {}", clean(reason))?;
         }
     }
+    for list in &report.touched_lists {
+        writeln!(out, "Liste des messages touchés : {}", list.display())?;
+    }
+    let access = &report.access;
+    writeln!(
+        out,
+        "Utilisateurs, mots de passe et droits sont ceux du {}. Peuvent se connecter :",
+        date(access.backed_up_at)
+    )?;
+    for user in &access.users {
+        let admin = if user.instance_admin {
+            ", administrateur"
+        } else {
+            ""
+        };
+        let tenants = clean(&user.tenants.join(", "));
+        writeln!(out, "  {}{admin} ({tenants})", clean(&user.login))?;
+    }
+    if !access.tokens.is_empty() {
+        writeln!(out, "Jetons d'API suspendus :")?;
+    }
+    for token in &access.tokens {
+        let (name, tenant) = (clean(&token.name), clean(&token.tenant_name));
+        writeln!(out, "  {name} ({tenant})")?;
+    }
+    writeln!(
+        out,
+        "Retirer qui n'a plus à y être, puis confirmer dans l'écran Serveur ou par `backup access --settle`."
+    )?;
     let left = report.check.missing.iter().any(|m| m.last_copy.is_some());
     if left {
         writeln!(

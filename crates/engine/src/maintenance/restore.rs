@@ -8,25 +8,33 @@
 //! vide. Une copie plus ancienne n'est prise que si on le demande.
 
 use crate::{
-    Result,
+    EngineError, Result,
+    engine::RESTORING,
     error::Context,
     events,
     maintenance::{
         backup::{
-            FileEntry, MANIFEST, Manifest, MissingTenant, PackState, SEAL, TenantEntry, bad,
-            copy_file, is_full, last_copy, live_tenants, misdated, read_manifest, safe,
-            sealed_manifest, snapshots,
+            FileEntry, Manifest, MissingTenant, PackState, SnapshotInfo, TenantEntry, bad,
+            describe, is_full, last_copy, live_tenants, misdated,
         },
-        catalog::{open_frozen, sql},
+        catalog::{Catalog, open_frozen, sql},
         check::{TenantCheck, TenantFiles, check_tenant},
+        damaged,
+        destination::{
+            Brief, Briefs, MANIFEST, SEAL, briefs, copy_file, copy_salvaged, hash_at, listed,
+            open_root, open_snapshot, read_manifest, safe, sealed_in, snapshots, split,
+        },
         require_instance,
         rules::{self, Newer, Rules},
+        settings::SettingsFile,
+        verdict::{NewerBackup, newer_than, why},
     },
     packs::sync_dir,
     tenant::create_dir,
 };
-use arcmail_control::{Access, Control, MasterKeySource};
-use arcmail_core::{BlobHash, PackId, TenantId, Timestamp};
+use arcmail_control::{Access, Control, MasterKeySource, RestoredAccess, suspend_restored_access};
+use arcmail_core::{PackId, TenantId, Timestamp};
+use arcmail_journal::folder::Folder;
 use arcmail_meta::MetaDb;
 use arcmail_store::{TenantKey, pack_file_name};
 use rusqlite::Connection;
@@ -35,6 +43,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeSet, HashSet},
     fs::{self, File},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -54,23 +63,19 @@ pub struct BackupCheck {
     pub tenants: Vec<TenantCheck>,
     /// Clients de l'instance dont rien n'est là : refusés au moment de la sauvegarde.
     pub missing: Vec<MissingTenant>,
+    /// Dégâts propres à cette sauvegarde, que l'exploitant a acceptés pour restaurer le reste. Ceux de
+    /// chaque client sont dans [`TenantCheck::accepted_problems`].
+    pub accepted_problems: Vec<String>,
+    /// Sauvegardes plus récentes que celle-ci : elle a été nommée, ou la dernière ne se lit pas.
+    pub newer: Vec<NewerBackup>,
+    /// Clients repris d'une sauvegarde plus ancienne, sur demande : leur courrier d'après y manque.
+    pub earlier: Vec<EarlierCopy>,
     /// À savoir avant de s'en servir : sauvegardes dont la date contredit l'ordre et, une fois
     /// restaurée, règles de suppression reprises de sauvegardes plus récentes.
     pub warnings: Vec<String>,
 }
 
 impl BackupCheck {
-    /// La copie est fidèle à l'original, dégâts connus de l'original compris, et aucun client n'y
-    /// manque.
-    pub fn is_faithful(&self) -> bool {
-        self.first_problem().is_none() && self.missing.is_empty()
-    }
-
-    fn first_problem(&self) -> Option<&String> {
-        let tenants = self.tenants.iter().flat_map(|t| &t.problems);
-        self.problems.iter().chain(tenants).next()
-    }
-
     fn warn(&mut self, id: TenantId, told: Vec<String>) {
         let told = told.into_iter().map(|told| format!("client {id} : {told}"));
         self.warnings.extend(told);
@@ -82,8 +87,11 @@ impl BackupCheck {
 pub struct RestoreReport {
     pub target: PathBuf,
     pub check: BackupCheck,
-    /// Clients repris d'une sauvegarde plus ancienne, sur demande : leur courrier d'après y manque.
-    pub earlier: Vec<EarlierCopy>,
+    /// Par client restauré avec une perte, la liste entière des messages touchés.
+    pub touched_lists: Vec<PathBuf>,
+    /// Les accès de ce jour-là : utilisateurs à relire, jetons d'API suspendus. Les sessions sont fermées.
+    #[serde(skip)]
+    pub access: RestoredAccess,
 }
 
 /// Client repris d'une sauvegarde plus ancienne que celle qui a été restaurée.
@@ -101,6 +109,12 @@ pub struct EarlierCopy {
 pub struct RestoreOptions {
     /// Pour chaque client absent de la sauvegarde, reprendre sa dernière bonne copie d'avant.
     pub earlier_copies: bool,
+    /// Restaurer tout ce qui est sain malgré un dégât de la sauvegarde. Ce qui manque est nommé, et
+    /// reste signalé dans l'instance restaurée.
+    ///
+    /// Une base ou un manifeste modifié n'est jamais repris : rien ne dirait ce qu'on y a changé. Le
+    /// client dont la base est abîmée est alors absent, voir [`Self::earlier_copies`].
+    pub accept_damage: bool,
 }
 
 /// Dossier provisoire, lisible par nous seuls, effacé à la fin.
@@ -124,8 +138,8 @@ impl Drop for Workspace {
 
 /// Sauvegarde dont le manifeste est authentique.
 pub(crate) struct Snapshot {
-    root: PathBuf,
-    dir: PathBuf,
+    root: Folder,
+    dir: Folder,
     pub manifest: Manifest,
 }
 
@@ -133,77 +147,150 @@ pub(crate) struct Snapshot {
 struct Source {
     snapshot: Snapshot,
     control: Control,
+    /// D'où vient la base de contrôle, si celle de cette sauvegarde est abîmée.
+    lender: Option<Snapshot>,
     _workspace: Workspace,
 }
 
-/// Le dossier des sauvegardes et le nom de l'une d'elles : la plus récente si aucune n'est nommée,
-/// parmi celles qui contiennent `tenant` s'il est donné.
-fn choose(
-    root: &Path,
-    snapshot: Option<&str>,
-    tenant: Option<TenantId>,
-) -> Result<(PathBuf, String)> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| bad(format!("dossier {} inaccessible : {e}", root.display())))?;
-    let name = match snapshot {
-        Some(name) => name.to_owned(),
-        None => {
-            let mut all = snapshots(&root)?;
-            all.retain(|(_, m)| match (m, tenant) {
-                (Ok(m), Some(id)) => m.tenants.iter().any(|t| t.id == id),
-                _ => true,
-            });
-            let Some((name, newest)) = all.pop() else {
-                return Err(bad("aucune sauvegarde complète dans ce dossier"));
-            };
-            // En prendre une plus ancienne sans le dire ferait perdre le courrier d'entre-temps.
-            // D'une illisible, on ne sait que la date : il faut pouvoir se fier aux dates.
-            let doubt = newest.is_ok_and(|m| !misdated(&all, &m).is_empty());
-            let lost = all
-                .iter()
-                .find(|(other, m)| m.is_err() && (doubt || *other > name));
-            if let Some((lost, _)) = lost {
-                return Err(bad(format!(
-                    "la plus récente, {lost}, est illisible : nommer celle à utiliser"
-                )));
-            }
-            name
-        }
-    };
-    if safe(&name)?.components().count() != 1 {
-        return Err(bad("nom de sauvegarde refusé"));
+/// Une base de contrôle de travail, copiée d'une sauvegarde et ouverte avec la clé maître.
+fn borrow_control(dir: &Folder, name: &str, key: MasterKeySource) -> Result<(Control, Workspace)> {
+    let manifest = read_manifest(dir, name)?;
+    // La base de contrôle s'ouvre en écriture : travailler sur une copie.
+    let workspace = Workspace::new()?;
+    let entry = manifest.files.iter().find(|f| f.path == CONTROL);
+    let entry = entry.ok_or_else(|| bad("base de contrôle absente du manifeste"))?;
+    let what = "copie de la base de contrôle";
+    let place = Folder::open(&workspace.0).ctx(what)?;
+    let from = dir.file(CONTROL).ctx(what)?;
+    let copied = copy_file(from, &place, CONTROL, None, &|| false)?;
+    if copied.whole != entry.blake3 {
+        return Err(bad(format!("{name} : base de contrôle modifiée")));
     }
-    Ok((root, name))
+    Ok((Control::open(&workspace.0, key)?, workspace))
+}
+
+/// Le nom de la sauvegarde demandée, ou de la plus récente, parmi celles qui contiennent `tenant` s'il est
+/// donné. En prendre une plus ancienne sans le dire ferait perdre le courrier d'entre-temps : si la
+/// dernière ne se lit pas, c'est à l'exploitant d'en nommer une.
+fn choose(all: &Briefs, snapshot: Option<&str>, tenant: Option<TenantId>) -> Result<String> {
+    if let Some(name) = snapshot {
+        if safe(name)?.components().count() != 1 {
+            return Err(bad("nom de sauvegarde refusé"));
+        }
+        return Ok(name.to_owned());
+    }
+    let readable = all.iter().filter_map(|(_, m)| m.as_ref().ok());
+    let last = readable
+        .filter(|m| tenant.is_none_or(|t| m.tenants.contains(&t)))
+        .max_by_key(|m| m.number);
+    let lost = match last {
+        Some(last) => newer_than(all, last, tenant)
+            .into_iter()
+            .find_map(|n| Some((n.snapshot, n.problem?))),
+        None => all
+            .iter()
+            .rev()
+            .find_map(|(name, m)| Some((name.clone(), why(name, m.as_ref().err()?)))),
+    };
+    match (lost, last) {
+        (Some((name, problem)), _) => Err(unusable(all, &name, tenant, problem)),
+        (None, Some(last)) => Ok(last.snapshot.clone()),
+        (None, None) => Err(bad("aucune sauvegarde complète dans ce dossier")),
+    }
+}
+
+/// Une sauvegarde dont rien ne dit ce qu'elle contenait : accepter un dégât n'y changerait rien.
+fn unusable(all: &Briefs, name: &str, tenant: Option<TenantId>, reason: String) -> EngineError {
+    let readable = all.iter().filter_map(|(_, m)| m.as_ref().ok());
+    let others = readable
+        .filter(|m| m.snapshot != name && tenant.is_none_or(|t| m.tenants.contains(&t)))
+        .max_by_key(|m| m.number);
+    EngineError::BackupUnusable {
+        snapshot: name.to_owned(),
+        reason,
+        other: others.map(|m| m.snapshot.clone()),
+    }
+}
+
+/// Une sauvegarde à restaurer, et celles qui sont plus récentes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ChosenBackup {
+    #[serde(flatten)]
+    pub info: SnapshotInfo,
+    pub newer: Vec<NewerBackup>,
+}
+
+/// La sauvegarde que [`restore_backup`] prendrait, de quoi la montrer avant. Son contenu n'est pas relu.
+pub fn choose_backup(
+    access: &Access,
+    source: &Path,
+    snapshot: Option<&str>,
+) -> Result<ChosenBackup> {
+    require_instance(access)?;
+    let mut all = listed(&open_root(source)?)?;
+    let name = choose(&all, snapshot, None)?;
+    let Some(at) = all.iter().position(|(n, _)| *n == name) else {
+        return Err(bad(format!("{name} : absente")));
+    };
+    let newer = match &all[at].1 {
+        Ok(chosen) => newer_than(&all, chosen, None),
+        Err(e) => return Err(unusable(&all, &name, None, why(&name, e))),
+    };
+    let info = describe(all.swap_remove(at));
+    Ok(ChosenBackup { info, newer })
 }
 
 impl Source {
     /// Ouvre une sauvegarde, la plus récente si aucune n'est nommée, et vérifie avec la clé maître
-    /// que son manifeste est bien celui que le moteur a écrit.
-    fn open(root: &Path, snapshot: Option<&str>, key: MasterKeySource) -> Result<Self> {
-        let (root, name) = choose(root, snapshot, None)?;
-        let dir = root.join("snapshots").join(&name);
-        let manifest = read_manifest(&dir, &name)?;
-
-        // La base de contrôle s'ouvre en écriture : travailler sur une copie.
-        let workspace = Workspace::new()?;
-        let entry = manifest.files.iter().find(|f| f.path == CONTROL);
-        let entry = entry.ok_or_else(|| bad("base de contrôle absente du manifeste"))?;
-        let copied = copy_file(
-            &dir.join(CONTROL),
-            &workspace.0.join(CONTROL),
-            None,
-            &|| false,
-        )?;
-        if copied.whole != entry.blake3 {
-            return Err(bad("base de contrôle modifiée"));
+    /// que son manifeste est bien celui que le moteur a écrit. `accept` : sa base de contrôle abîmée,
+    /// prendre celle de la sauvegarde la plus proche.
+    fn open(
+        root: &Path,
+        snapshot: Option<&str>,
+        key: MasterKeySource,
+        accept: bool,
+    ) -> Result<Self> {
+        let root = open_root(root)?;
+        let all = listed(&root)?;
+        let name = choose(&all, snapshot, None)?;
+        let dir = open_snapshot(&root, &name)?;
+        let unusable = |e: EngineError| unusable(&all, &name, None, why(&name, &e));
+        let ours = read_manifest(&dir, &name).map_err(unusable)?.number;
+        let problem = match borrow_control(&dir, &name, key.clone()) {
+            Ok((control, workspace)) => {
+                return Ok(Self {
+                    snapshot: Snapshot::open(&control, root, &name).map_err(unusable)?,
+                    control,
+                    lender: None,
+                    _workspace: workspace,
+                });
+            }
+            Err(e) => e,
+        };
+        if !accept {
+            return Err(problem);
         }
-        let control = Control::open(&workspace.0, key)?;
-        Ok(Self {
-            snapshot: Snapshot::open(&control, root, &name)?,
-            control,
-            _workspace: workspace,
-        })
+        let others = all.iter().filter_map(|(_, m)| m.as_ref().ok());
+        let mut others: Vec<_> = others.filter(|m| m.snapshot != name).collect();
+        others.sort_by_key(|m| m.number.abs_diff(ours));
+        for other in others {
+            let other = &other.snapshot;
+            let lent = open_snapshot(&root, other).and_then(|dir| {
+                let (control, workspace) = borrow_control(&dir, other, key.clone())?;
+                let again = || root.try_clone().ctx("lecture des sauvegardes");
+                Ok(Self {
+                    lender: Some(Snapshot::open(&control, again()?, other)?),
+                    snapshot: Snapshot::open(&control, again()?, &name)?,
+                    control,
+                    _workspace: workspace,
+                })
+            });
+            match lent {
+                Ok(source) => return Ok(source),
+                Err(e) => tracing::warn!(snapshot = %other, error = %e, "base de contrôle écartée"),
+            }
+        }
+        Err(problem)
     }
 
     fn key(&self, tenant: TenantId) -> Result<TenantKey> {
@@ -211,12 +298,12 @@ impl Source {
         Ok(TenantKey::from_bytes(*key.expose()))
     }
 
-    fn missing(&self, all: &[(String, Result<Manifest>)]) -> Vec<MissingTenant> {
+    fn missing(&self, all: &Briefs) -> Vec<MissingTenant> {
         let manifest = &self.snapshot.manifest;
         let missing = manifest.missing.iter().map(|m| MissingTenant {
             tenant: m.id,
             reason: m.reason.clone(),
-            last_copy: last_copy(all, m.id, manifest),
+            last_copy: last_copy(all, m.id, manifest.number),
         });
         missing.collect()
     }
@@ -225,9 +312,10 @@ impl Source {
         &self,
         problems: Vec<String>,
         tenants: Vec<TenantCheck>,
-        all: &[(String, Result<Manifest>)],
+        all: &Briefs,
     ) -> BackupCheck {
         let manifest = &self.snapshot.manifest;
+        let brief = Brief::from(manifest);
         BackupCheck {
             snapshot: manifest.snapshot.clone(),
             number: manifest.number,
@@ -236,7 +324,10 @@ impl Source {
             problems,
             tenants,
             missing: self.missing(all),
-            warnings: misdated(all, manifest),
+            accepted_problems: Vec::new(),
+            newer: self.snapshot.newer_backups(all, None),
+            earlier: Vec::new(),
+            warnings: misdated(all, &brief),
         }
     }
 }
@@ -244,12 +335,9 @@ impl Source {
 impl Snapshot {
     /// `control` : la base de cette instance, ou celle d'une de ses sauvegardes. Son sceau tient à
     /// la clé de l'instance, qui ne change jamais.
-    fn open(control: &Control, root: PathBuf, name: &str) -> Result<Self> {
-        let dir = root.join("snapshots").join(name);
-        let manifest = sealed_manifest(control, &dir, name)?;
-        if manifest.snapshot != name {
-            return Err(bad(format!("{name} : manifeste d'une autre sauvegarde")));
-        }
+    fn open(control: &Control, root: Folder, name: &str) -> Result<Self> {
+        let dir = open_snapshot(&root, name)?;
+        let manifest = sealed_in(control, &dir, name)?;
         Ok(Self {
             root,
             dir,
@@ -257,42 +345,88 @@ impl Snapshot {
         })
     }
 
-    /// La sauvegarde nommée, ou la plus récente qui contient ce client.
+    /// La sauvegarde nommée, ou la plus récente qui contient ce client, et toutes celles du dossier.
     pub fn with_tenant(
         control: &Control,
         root: &Path,
         snapshot: Option<&str>,
         tenant: TenantId,
-    ) -> Result<Self> {
-        let (root, name) = choose(root, snapshot, Some(tenant))?;
-        Self::open(control, root, &name)
+    ) -> Result<(Self, Briefs)> {
+        let root = open_root(root)?;
+        let all = briefs(control, &root)?;
+        let name = choose(&all, snapshot, Some(tenant))?;
+        let found = all.iter().find(|(n, _)| *n == name);
+        if let Some((_, Err(e))) = found {
+            return Err(unusable(&all, &name, Some(tenant), why(&name, e)));
+        }
+        Ok((Self::open(control, root, &name)?, all))
+    }
+
+    /// Les sauvegardes plus récentes, et ce que la dernière a de messages que celle-ci n'a pas.
+    pub fn newer_backups(&self, all: &Briefs, tenant: Option<TenantId>) -> Vec<NewerBackup> {
+        let mut newer = newer_than(all, &Brief::from(&self.manifest), tenant);
+        if let Some(last) = newer.first_mut().filter(|n| n.problem.is_none()) {
+            let found = all.iter().find(|(name, _)| *name == last.snapshot);
+            let there = found.and_then(|(_, m)| m.as_ref().ok());
+            let tenants = there.map_or(&[][..], |m| &m.tenants);
+            let counted = tenants
+                .iter()
+                .filter(|t| tenant.is_none_or(|only| only == **t))
+                .map(|t| self.lost_since(&last.snapshot, *t))
+                .sum::<Result<u64>>();
+            match counted {
+                Ok(lost) => last.lost_messages = Some(lost),
+                Err(e) => tracing::warn!(error = %e, "messages plus récents non comptés"),
+            }
+        }
+        newer
+    }
+
+    fn lost_since(&self, newer: &str, tenant: TenantId) -> Result<u64> {
+        let base = Path::new("tenants").join(tenant.to_string()).join(BASE);
+        let there = open_snapshot(&self.root, newer)?;
+        let ours = self.manifest.tenants.iter().any(|t| t.id == tenant);
+        let ours = ours.then(|| self.dir.join(&base));
+        Catalog::open_frozen(&there.join(&base))?.absent_from(ours.as_deref())
     }
 
     /// Les bases de ce client dans les sauvegardes faites après celle-ci, de la plus récente à la
-    /// plus ancienne.
-    pub fn newer(&self, id: TenantId, now: Timestamp) -> Result<impl Iterator<Item = Newer>> {
+    /// plus ancienne. Sans un sceau vérifié par `control`, un manifeste ne dit rien : n'importe qui
+    /// pourrait en poser un plus récent, sans aucun gel.
+    pub fn newer(
+        &self,
+        control: &Control,
+        id: TenantId,
+        now: Timestamp,
+    ) -> Result<impl Iterator<Item = Newer>> {
         let base = format!("tenants/{id}/meta.sqlite");
-        let dir = self.root.join("snapshots");
+        let what = "lecture des sauvegardes";
+        let dir = self.root.folder("snapshots").ctx(what)?;
+        let dir = dir.ok_or_else(|| bad("dossier des sauvegardes absent"))?;
         let mut found = Vec::new();
-        for (name, manifest) in snapshots(&self.root)?.into_iter().rev() {
-            let path = dir.join(&name).join(&base);
+        for (name, manifest) in snapshots(control, &self.root)?.into_iter().rev() {
+            let there = |name: &str| {
+                let inside = dir.folder(name).ok().flatten()?;
+                inside.file_at(Path::new(&base)).ok().map(|_| inside)
+            };
             match manifest {
                 Ok(m) if m.number > self.manifest.number => {
                     let file = m.files.into_iter().find(|f| f.path == base);
-                    found.extend(file.map(|file| (name, path, Some(file))));
+                    let inside = file.and_then(|file| Some((there(&name)?, Some(file))));
+                    found.extend(inside.map(|(inside, file)| (name, inside, file)));
                 }
-                Err(_) if name > self.manifest.snapshot && path.is_file() => {
-                    found.push((name, path, None));
+                Err(_) if name > self.manifest.snapshot => {
+                    found.extend(there(&name).map(|inside| (name, inside, None)));
                 }
                 _ => {}
             }
         }
-        // Sans manifeste, seule la date dit que celles-là sont plus récentes : elles comptent sans
+        // Sans manifeste scellé, seule la date dit que celles-là sont plus récentes : elles comptent sans
         // faire foi.
         found.sort_by_key(|(_, _, file)| file.is_some());
-        Ok(found.into_iter().map(move |(name, path, file)| {
-            let mut rules = Rules::read_frozen(&path, id, now);
-            match file.as_ref().map(|file| check_file(&path, file)) {
+        Ok(found.into_iter().map(move |(name, inside, file)| {
+            let mut rules = Rules::read_frozen(&inside.join(&base), id, now);
+            match file.as_ref().map(|file| check_file(&inside, file)) {
                 Some(Ok(Some(problem))) => rules.doubt(problem),
                 Some(Err(e)) => rules.doubt(e),
                 _ => {}
@@ -303,11 +437,6 @@ impl Snapshot {
                 settles: file.is_some(),
             }
         }))
-    }
-
-    /// Voir [`misdated`].
-    pub fn misdated(&self) -> Result<Vec<String>> {
-        Ok(misdated(&snapshots(&self.root)?, &self.manifest))
     }
 
     pub fn tenant(&self, id: TenantId) -> Result<&TenantEntry> {
@@ -323,6 +452,13 @@ impl Snapshot {
         packs.join(pack_file_name(pack))
     }
 
+    /// Copies partagées de ce client. `None` si le dossier manque.
+    fn shared(&self, tenant: TenantId) -> Result<Option<Folder>> {
+        self.root
+            .descend(&Path::new("packs").join(tenant.to_string()))
+            .ctx("lecture des packs sauvegardés")
+    }
+
     /// Fichiers d'un client propres à cette sauvegarde, et leur place dans son dossier.
     fn files_of(&self, id: TenantId) -> impl Iterator<Item = (&FileEntry, &str)> {
         let prefix = format!("tenants/{id}/");
@@ -334,13 +470,24 @@ impl Snapshot {
     /// journal.
     fn keep_rules(
         &self,
+        control: &Control,
         id: TenantId,
         dir: &Path,
         access: &Access,
         now: Timestamp,
+        note: &Value,
     ) -> Result<Vec<String>> {
-        let told = rules::carry(dir, id, self.newer(id, now)?, &events::actor(access), now)?;
-        let extra = json!({ "warnings": told });
+        let told = rules::carry(
+            dir,
+            id,
+            self.newer(control, id, now)?,
+            &events::actor(access),
+            now,
+        )?;
+        let mut extra = json!({ "warnings": told });
+        if let (Value::Object(extra), Value::Object(note)) = (&mut extra, note) {
+            extra.extend(note.clone());
+        }
         note_restore(dir, id, &self.manifest, access, now, extra)?;
         Ok(told)
     }
@@ -352,31 +499,67 @@ impl Snapshot {
         packs.chain(files).fold(0, u64::saturating_add)
     }
 
-    /// Copie un client dans `dir`, chaque fichier comparé au manifeste.
+    /// Copie un client dans `dir`, chaque fichier comparé au manifeste. `accept` : prendre tel quel un
+    /// pack ou un fichier du journal abîmé, et le dire. Jamais sa base.
     pub fn copy_tenant(
         &self,
         entry: &TenantEntry,
         dir: &Path,
+        accept: bool,
         stopping: &dyn Fn() -> bool,
-    ) -> Result<()> {
-        create_dir(&dir.join("packs"))?;
+    ) -> Result<Damage> {
+        create_dir(dir)?;
+        let what = "restauration d'un client";
+        let to = Folder::open(dir).ctx(what)?;
+        let packs = to.make("packs").ctx(what)?;
         // Le manifeste ne cite que des fichiers : un journal encore vide n'y est pas.
-        create_dir(&dir.join("journal"))?;
+        to.make("journal").ctx(what)?;
+        let mut damage = Damage::default();
         for (file, place) in self.files_of(entry.id) {
-            let from = self.dir.join(safe(&file.path)?);
-            copy_checked(&from, &dir.join(safe(place)?), file, stopping)?;
-        }
-        for pack in &entry.packs {
-            let Some(blake3) = pack.blake3 else { continue };
-            let from = self.shared_pack(entry, pack.id);
-            let to = dir.join("packs").join(pack_file_name(pack.id));
-            let copied = copy_file(&from, &to, None, stopping)?;
-            // Un pack que l'original avait déjà abîmé a pu être recopié depuis, meilleur.
-            if copied.whole != blake3 && pack.state == PackState::Good {
-                return Err(bad(format!("pack {} modifié", pack.id)));
+            let copied = copy_checked(&self.dir, &to, place, file, stopping);
+            let Err(e) = copied else { continue };
+            if !accept || place == BASE || is_final(&e) {
+                return Err(e);
+            }
+            let salvaged = self.dir.file_at(safe(&file.path)?);
+            let (parent, name) = split(safe(place)?)?;
+            let parent = to.make_all(parent).ctx(what)?;
+            damage.note(place, salvage(salvaged, &parent, name)?);
+            let pack = place.strip_prefix("packs/").and_then(pack_named);
+            match pack {
+                Some(pack) => _ = damage.packs.insert(pack),
+                None => damage.journal = true,
             }
         }
-        sync_dir(&dir.join("packs"))
+        let shared = self.shared(entry.id)?;
+        let shared = || {
+            let missing = || std::io::Error::from(ErrorKind::NotFound);
+            shared.as_ref().ok_or_else(missing)
+        };
+        for pack in &entry.packs {
+            let Some(blake3) = pack.blake3 else { continue };
+            let name = pack_file_name(pack.id);
+            let from = shared().and_then(|dir| dir.file(&name));
+            let copied = from
+                .ctx(format!("pack {} de la sauvegarde", pack.id))
+                .and_then(|from| copy_file(from, &packs, &name, None, stopping));
+            let problem = match copied {
+                // Un pack que l'original avait déjà abîmé a pu être recopié depuis, meilleur.
+                Ok(copied) if copied.whole == blake3 || pack.state != PackState::Good => continue,
+                Ok(_) => bad(format!("pack {} modifié", pack.id)),
+                Err(e) if is_final(&e) => return Err(e),
+                Err(e) => e,
+            };
+            if !accept {
+                return Err(problem);
+            }
+            tracing::warn!(tenant = %entry.id, pack = %pack.id, error = %problem, "pack repris abîmé");
+            let there = salvage(shared().and_then(|dir| dir.file(&name)), &packs, &name)?;
+            damage.note(&format!("packs/{name}"), there);
+            damage.packs.insert(pack.id);
+        }
+        packs.sync().ctx(what)?;
+        Ok(damage)
     }
 
     /// Contrôle un client restauré dans `dir`.
@@ -385,9 +568,40 @@ impl Snapshot {
         entry: &TenantEntry,
         key: &TenantKey,
         dir: &Path,
+        damage: &Damage,
     ) -> Result<TenantCheck> {
         let pack = |id| dir.join("packs").join(pack_file_name(id));
-        self.check_tenant(entry, key, dir, &pack)
+        let mut check = self.check_tenant(entry, key, dir, &pack, damage)?;
+        // Un fichier repris abîmé est une perte, même si rien ne la montre à la relecture : un journal
+        // coupé net paraît seulement plus court.
+        let told: HashSet<String> = check.wounds.iter().map(|w| w.pack.to_string()).collect();
+        for (place, state) in &damage.files {
+            let pack = pack_named(place.strip_prefix("packs/").unwrap_or_default());
+            if pack.is_none_or(|pack| !told.contains(&pack.to_string())) {
+                check.accepted_problems.push(format!("{place} : {state}"));
+            }
+            check.damaged_files.push(place.clone());
+        }
+        Ok(check)
+    }
+
+    /// Copie un client puis contrôle la copie. Un dégât accepté y est inscrit pour l'instance
+    /// restaurée, et la liste entière des messages touchés est rendue avec.
+    pub fn restore_into(
+        &self,
+        entry: &TenantEntry,
+        key: &TenantKey,
+        dir: &Path,
+        accept: bool,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<(TenantCheck, Option<PathBuf>)> {
+        let damage = self.copy_tenant(entry, dir, accept, stopping)?;
+        let check = self.check_restored(entry, key, dir, &damage)?;
+        if let Some(problem) = check.problems.first() {
+            return Err(bad(format!("copie restaurée non conforme : {problem}")));
+        }
+        let list = damaged::remember(dir, &check, self.manifest.created_at)?;
+        Ok((check, list))
     }
 
     /// Contrôle un client dont les fichiers sont là où `pack` le dit.
@@ -397,6 +611,7 @@ impl Snapshot {
         key: &TenantKey,
         dir: &Path,
         pack: &dyn Fn(PackId) -> PathBuf,
+        damage: &Damage,
     ) -> Result<TenantCheck> {
         let bad: HashSet<PackId> = entry
             .packs
@@ -411,7 +626,9 @@ impl Snapshot {
             journal: dir.join("journal"),
             pack,
             known_bad: &|id| bad.contains(&id),
+            accepted: &|id| damage.packs.contains(&id),
             journal_known_bad: entry.journal_damaged,
+            journal_accepted: damage.journal,
             already_read: None,
         };
         check_tenant(entry.id, key, &files)
@@ -424,44 +641,62 @@ impl Snapshot {
         for file in &self.manifest.files {
             let path = safe(&file.path)?;
             expected.insert(path.to_owned());
-            problems.extend(check_file(&self.dir.join(path), file)?);
+            problems.extend(check_file(&self.dir, file)?);
         }
         expected.extend([PathBuf::from(MANIFEST), PathBuf::from(SEAL)]);
-        extra_files(&self.dir, Path::new(""), &expected, &mut problems)?;
+        let found = self.dir.files().ctx("lecture d'une sauvegarde")?;
+        let extra = found.iter().filter(|f| !expected.contains(Path::new(f)));
+        problems.extend(extra.map(|f| format!("{f} : absent du manifeste")));
         Ok(problems)
     }
 }
 
-fn check_file(path: &Path, expected: &FileEntry) -> Result<Option<String>> {
-    let mut hasher = blake3::Hasher::new();
-    let read = File::open(path).and_then(|f| hasher.update_reader(f).map(|_| ()));
-    let problem = match read {
-        Err(e) => Some(format!("{} : {e}", expected.path)),
-        Ok(()) if BlobHash(*hasher.finalize().as_bytes()) != expected.blake3 => {
-            Some(format!("{} : modifié", expected.path))
-        }
-        Ok(()) => None,
-    };
-    Ok(problem)
+const BASE: &str = "meta.sqlite";
+
+/// Ce qu'une copie a d'abîmé, et que l'exploitant accepte.
+#[derive(Debug, Default)]
+pub(crate) struct Damage {
+    packs: BTreeSet<PackId>,
+    journal: bool,
+    /// Chaque fichier repris, et ce qu'il avait.
+    files: Vec<(String, &'static str)>,
 }
 
-fn extra_files(
-    root: &Path,
-    relative: &Path,
-    expected: &BTreeSet<PathBuf>,
-    problems: &mut Vec<String>,
-) -> Result<()> {
-    let dir = root.join(relative);
-    for entry in fs::read_dir(&dir).ctx(format!("lecture de {}", dir.display()))? {
-        let entry = entry.ctx(format!("lecture de {}", dir.display()))?;
-        let path = relative.join(entry.file_name());
-        if entry.file_type().ctx("lecture d'un dossier")?.is_dir() {
-            extra_files(root, &path, expected, problems)?;
-        } else if !expected.contains(&path) {
-            problems.push(format!("{} : absent du manifeste", path.display()));
+impl Damage {
+    fn note(&mut self, place: &str, there: bool) {
+        let state = if there { "modifié" } else { "absent" };
+        self.files.push((place.to_owned(), state));
+    }
+}
+
+/// Plus de place, ou arrêt demandé : accepter un dégât n'y changerait rien.
+fn is_final(e: &EngineError) -> bool {
+    is_full(e) || matches!(e, EngineError::Closed | EngineError::Crashed)
+}
+
+fn pack_named(name: &str) -> Option<PackId> {
+    name.strip_suffix(".pack")?.parse().ok()
+}
+
+/// Prend ce qui se lit encore d'un fichier abîmé. Faux : il manque, et le reste.
+fn salvage(source: std::io::Result<File>, to: &Folder, name: &str) -> Result<bool> {
+    match source {
+        Ok(source) => copy_salvaged(&source, to, name).map(|_| true),
+        Err(e) => {
+            tracing::warn!(file = name, error = %e, "fichier de la sauvegarde illisible");
+            to.remove(name).ctx("fichier abîmé")?;
+            Ok(false)
         }
     }
-    Ok(())
+}
+
+/// Ce qui ne va pas dans un fichier propre à la sauvegarde `dir`.
+fn check_file(dir: &Folder, expected: &FileEntry) -> Result<Option<String>> {
+    Ok(match hash_at(dir, safe(&expected.path)?) {
+        Err(e) => Some(format!("{} : {e}", expected.path)),
+        Ok(hash) if hash != expected.blake3 => Some(format!("{} : modifié", expected.path)),
+        Ok(_) => None,
+    })
 }
 
 /// Contrôle complet d'une sauvegarde, sans rien y écrire : authenticité du manifeste, empreinte de
@@ -476,9 +711,10 @@ pub fn verify_backup(
     key: MasterKeySource,
 ) -> Result<BackupCheck> {
     require_instance(access)?;
-    let source = Source::open(source, snapshot, key)?;
+    let source = Source::open(source, snapshot, key, false)?;
     let found = &source.snapshot;
     let problems = found.check_files()?;
+    let all = briefs(&source.control, &found.root)?;
     let mut tenants = Vec::new();
     for entry in &found.manifest.tenants {
         let dir = found.dir.join("tenants").join(entry.id.to_string());
@@ -491,10 +727,17 @@ pub fn verify_backup(
             }
         };
         let key = source.key(entry.id);
-        let result = key.and_then(|key| found.check_tenant(entry, &key, &dir, &pack));
+        let result =
+            key.and_then(|key| found.check_tenant(entry, &key, &dir, &pack, &Damage::default()));
         tenants.push(checked(entry, result));
     }
-    Ok(source.check_of(problems, tenants, &snapshots(&found.root)?))
+    let mut check = source.check_of(problems, tenants, &all);
+    // La question est « celle-ci est-elle bonne ? » : une ancienne saine l'est. Ce qu'on perdrait à la
+    // restaurer est à savoir, pas un défaut ; la restauration, elle, en fait un.
+    let newer = check.newer.iter().map(ToString::to_string);
+    check.warnings.extend(newer);
+    check.newer.clear();
+    Ok(check)
 }
 
 /// Un client incontrôlable (base illisible) est un dégât du rapport, pas la fin du contrôle.
@@ -506,8 +749,13 @@ fn checked(entry: &TenantEntry, result: Result<TenantCheck>) -> TenantCheck {
         journal_entries: 0,
         problems: vec![e.to_string()],
         known_problems: Vec::new(),
+        accepted_problems: Vec::new(),
         damaged_messages: Vec::new(),
         damaged_message_count: 0,
+        touched: Vec::new(),
+        suspects: Vec::new(),
+        wounds: Vec::new(),
+        damaged_files: Vec::new(),
     })
 }
 
@@ -541,7 +789,8 @@ pub fn restore_backup_with(
     options: &RestoreOptions,
 ) -> Result<RestoreReport> {
     require_instance(access)?;
-    let source = Source::open(source, snapshot, key)?;
+    let accept = options.accept_damage;
+    let source = Source::open(source, snapshot, key, accept)?;
     let found = &source.snapshot;
     let manifest = &found.manifest;
     create_dir(target)?;
@@ -555,58 +804,103 @@ pub fn restore_backup_with(
     if target
         .canonicalize()
         .ctx("dossier à restaurer")?
-        .starts_with(&found.root)
+        .starts_with(found.root.path())
     {
         return Err(bad("le dossier à restaurer est dans la sauvegarde"));
     }
-    require_same_tenants(found)?;
+    if source.lender.is_none() {
+        require_same_tenants(found)?;
+    }
     // Présent d'abord : sans base de contrôle, ce dossier refuse de s'ouvrir comme neuf.
     let folders = target.join("tenants");
     create_dir(&folders)?;
+    let place = Folder::open(target).ctx("dossier à restaurer")?;
     if manifest.tenants.is_empty() {
         tracing::warn!("cette sauvegarde ne contient aucun client");
     }
 
-    let mut control = None;
+    let mut accepted = Vec::new();
     for file in &manifest.files {
-        if file.path == CONTROL {
-            control = Some(file);
-        } else if !file.path.starts_with("tenants/") {
-            let path = safe(&file.path)?;
-            copy_checked(&found.dir.join(path), &target.join(path), file, &|| false)?;
+        if file.path == CONTROL || file.path.starts_with("tenants/") {
+            continue;
+        }
+        match copy_checked(&found.dir, &place, &file.path, file, &|| false) {
+            Ok(()) => {}
+            // Des réglages réécrits enverraient les sauvegardes ailleurs : ceux de départ.
+            Err(e) if accept && !is_final(&e) => {
+                place.remove(&file.path).ctx("dossier à restaurer")?;
+                accepted.push(format!("{} : non repris, {e}", file.path));
+            }
+            Err(e) => return Err(e),
         }
     }
-    let control = control.ok_or_else(|| bad("base de contrôle absente du manifeste"))?;
-    for entry in &manifest.tenants {
-        found.copy_tenant(entry, &folders.join(entry.id.to_string()), &|| false)?;
-    }
-    let mut tenants = Vec::new();
+    let all = briefs(&source.control, &found.root)?;
+    let (mut tenants, mut touched_lists, mut lost) = (Vec::new(), Vec::new(), Vec::new());
     for entry in &manifest.tenants {
         let dir = folders.join(entry.id.to_string());
-        tenants.push(found.check_restored(entry, &source.key(entry.id)?, &dir)?);
+        let restored = source
+            .key(entry.id)
+            .and_then(|key| found.restore_into(entry, &key, &dir, accept, &|| false));
+        match restored {
+            Ok((check, list)) => {
+                tenants.push(check);
+                touched_lists.extend(list);
+            }
+            // Les autres n'y sont pour rien.
+            Err(e) if accept && !is_final(&e) => {
+                remove(&dir)?;
+                lost.push(MissingTenant {
+                    tenant: entry.id,
+                    reason: e.to_string(),
+                    last_copy: last_copy(&all, entry.id, manifest.number),
+                });
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let all = snapshots(&found.root)?;
     let mut check = source.check_of(Vec::new(), tenants, &all);
-    if let Some(problem) = check.first_problem() {
-        return Err(bad(format!("copie restaurée non conforme : {problem}")));
+    if let Some(lender) = &source.lender {
+        let from = &lender.manifest.snapshot;
+        accepted.push(format!(
+            "base de contrôle abîmée : celle de {from} est reprise, utilisateurs et droits compris"
+        ));
+        let live = live_tenants(&lender.dir.join(CONTROL))?;
+        let here: HashSet<_> = manifest.tenants.iter().map(|t| t.id).collect();
+        let absent = live
+            .difference(&here)
+            .filter(|id| !check.missing.iter().any(|m| m.tenant == **id));
+        lost.extend(absent.map(|id| MissingTenant {
+            tenant: *id,
+            reason: "supprimé depuis, ou absent de cette sauvegarde".into(),
+            last_copy: last_copy(&all, *id, manifest.number),
+        }));
     }
+    check.accepted_problems = accepted;
+    check.missing.extend(lost);
     let now = jiff::Timestamp::now().as_second();
-    for entry in &manifest.tenants {
-        let dir = folders.join(entry.id.to_string());
-        let told = found.keep_rules(entry.id, &dir, access, now)?;
-        check.warn(entry.id, told);
+    for tenant in check.tenants.clone() {
+        let dir = folders.join(tenant.tenant.to_string());
+        let told = found.keep_rules(
+            &source.control,
+            tenant.tenant,
+            &dir,
+            access,
+            now,
+            &damage_note(&tenant),
+        )?;
+        check.warn(tenant.tenant, told);
     }
 
-    let mut earlier = Vec::new();
     if options.earlier_copies {
         let mut missing = Vec::new();
         for mut tenant in std::mem::take(&mut check.missing) {
             let dir = folders.join(tenant.tenant.to_string());
-            match take_earlier(&source, &all, tenant.tenant, &dir, access, now)? {
-                Ok((copy, checked, told)) => {
-                    check.warn(tenant.tenant, told);
-                    check.tenants.push(checked);
-                    earlier.push(copy);
+            match take_earlier(&source, &all, tenant.tenant, &dir, access, now, accept)? {
+                Ok(taken) => {
+                    check.warn(tenant.tenant, taken.told);
+                    check.tenants.push(taken.check);
+                    touched_lists.extend(taken.list);
+                    check.earlier.push(taken.copy);
                 }
                 Err(passed_over) => {
                     for reason in passed_over {
@@ -619,8 +913,28 @@ pub fn restore_backup_with(
         check.missing = missing;
     }
 
-    let from = found.dir.join(CONTROL);
-    copy_checked(&from, &target.join(CONTROL), control, &|| false)?;
+    // L'originale tourne peut-être encore, et sauvegarde là où ces réglages le disent.
+    if target.join(SettingsFile::NAME).exists()
+        && let Err(e) = SettingsFile::new(target).mark_restored()
+    {
+        check
+            .warnings
+            .push(format!("réglages d'entretien illisibles : {e}"));
+    }
+
+    // En dernier : sans elle, un dossier à moitié restauré refuse de s'ouvrir.
+    let lender = source.lender.as_ref().unwrap_or(found);
+    let control = lender.manifest.files.iter().find(|f| f.path == CONTROL);
+    let control = control.ok_or_else(|| bad("base de contrôle absente du manifeste"))?;
+    // Une seconde copie, préparée sous un autre nom : jetons et sessions d'avant n'y valent plus rien
+    // quand elle prend sa place.
+    let ready = format!("{CONTROL}{RESTORING}");
+    copy_checked(&lender.dir, &place, &ready, control, &|| false)?;
+    let backed_up_at = lender.manifest.created_at;
+    let access = suspend_restored_access(&place.join(&ready), backed_up_at, now)?;
+    let what = "mise en place de la base de contrôle";
+    place.file(&ready).and_then(|f| f.sync_all()).ctx(what)?;
+    place.rename(&ready, &place, CONTROL).ctx(what)?;
     sync_dir(&folders)?;
     sync_dir(target)?;
     for missing in &check.missing {
@@ -633,65 +947,103 @@ pub fn restore_backup_with(
     Ok(RestoreReport {
         target: target.to_owned(),
         check,
-        earlier,
+        touched_lists,
+        access,
     })
 }
 
-/// Copie reprise, son contrôle, et ce qui a été reporté des sauvegardes plus récentes.
-type Taken = (EarlierCopy, TenantCheck, Vec<String>);
+fn remove(dir: &Path) -> Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e).ctx("retrait d'une copie écartée"),
+        _ => Ok(()),
+    }
+}
 
-/// La dernière copie d'un client, d'avant la sauvegarde restaurée, qui se relit en entier. Sinon,
-/// pourquoi chacune a été écartée.
+/// Ce que le journal du client garde d'un dégât accepté.
+pub(crate) fn damage_note(check: &TenantCheck) -> Value {
+    if check.accepted_problems.is_empty() {
+        return json!({});
+    }
+    let packs: Vec<PackId> = check.wounds.iter().map(|w| w.pack).collect();
+    let messages = check.damaged_message_count;
+    let files = &check.damaged_files;
+    json!({ "accepted_damage": { "packs": packs, "messages": messages, "files": files } })
+}
+
+/// Copie reprise d'une sauvegarde plus ancienne.
+struct Taken {
+    copy: EarlierCopy,
+    check: TenantCheck,
+    list: Option<PathBuf>,
+    /// Reporté des sauvegardes plus récentes.
+    told: Vec<String>,
+}
+
+/// La dernière copie d'un client, d'avant la sauvegarde restaurée, qui se relit en entier ; à défaut,
+/// si l'exploitant l'accepte, la dernière qui a perdu quelque chose. Sinon, pourquoi chacune a été
+/// écartée.
 fn take_earlier(
     source: &Source,
-    all: &[(String, Result<Manifest>)],
+    all: &Briefs,
     id: TenantId,
     dir: &Path,
     access: &Access,
     now: Timestamp,
+    accept: bool,
 ) -> Result<Result<Taken, Vec<String>>> {
     let restored = &source.snapshot;
     let key = match source.key(id) {
         Ok(key) => key,
         Err(e) => return Ok(Err(vec![format!("clé du client : {e}")])),
     };
+    let lender = source.lender.as_ref().unwrap_or(restored);
     let mut passed_over = Vec::new();
-    let mut before = restored.manifest.clone();
-    while let Some(name) = last_copy(all, id, &before) {
-        let attempt = || {
-            let found = Snapshot::open(&source.control, restored.root.clone(), &name)?;
-            let entry = found.tenant(id)?;
-            found.copy_tenant(entry, dir, &|| false)?;
-            let check = found.check_restored(entry, &key, dir)?;
-            if let Some(problem) = check.problems.first() {
-                return Err(bad(problem));
+    for accept in [false, true].into_iter().filter(|a| accept || !a) {
+        let mut before = restored.manifest.number;
+        while let Some(name) = last_copy(all, id, before) {
+            let attempt = || {
+                let root = restored.root.try_clone().ctx("lecture des sauvegardes")?;
+                let found = Snapshot::open(&source.control, root, &name)?;
+                let entry = found.tenant(id)?;
+                let (check, list) = found.restore_into(entry, &key, dir, accept, &|| false)?;
+                reserve_accounts(&open_frozen(&lender.dir.join(CONTROL))?, dir, id)?;
+                let told = found.keep_rules(
+                    &source.control,
+                    id,
+                    dir,
+                    access,
+                    now,
+                    &damage_note(&check),
+                )?;
+                Ok((found.manifest.created_at, check, list, told))
+            };
+            match attempt() {
+                Ok((created_at, check, list, told)) => {
+                    let copy = EarlierCopy {
+                        tenant: id,
+                        snapshot: name,
+                        created_at,
+                        passed_over,
+                    };
+                    return Ok(Ok(Taken {
+                        copy,
+                        check,
+                        list,
+                        told,
+                    }));
+                }
+                // Une copie plus ancienne n'y changerait rien.
+                Err(e) if is_final(&e) => return Err(e),
+                Err(e) if !accept => passed_over.push(format!("{name} écartée : {e}")),
+                Err(e) => tracing::warn!(snapshot = %name, error = %e, "copie écartée"),
             }
-            reserve_accounts(&open_frozen(&restored.dir.join(CONTROL))?, dir, id)?;
-            let told = found.keep_rules(id, dir, access, now)?;
-            Ok((found.manifest.created_at, check, told))
-        };
-        match attempt() {
-            Ok((created_at, check, told)) => {
-                let copy = EarlierCopy {
-                    tenant: id,
-                    snapshot: name,
-                    created_at,
-                    passed_over,
-                };
-                return Ok(Ok((copy, check, told)));
-            }
-            // Une copie plus ancienne n'y changerait rien.
-            Err(e) if is_full(&e) => return Err(e),
-            Err(e) => passed_over.push(format!("{name} écartée : {e}")),
+            remove(dir)?;
+            let found = all.iter().find(|(n, _)| *n == name);
+            let Some((_, Ok(found))) = found else {
+                break;
+            };
+            before = found.number;
         }
-        if dir.exists() {
-            fs::remove_dir_all(dir).ctx("retrait d'une copie écartée")?;
-        }
-        let manifest = all.iter().find(|(n, _)| *n == name);
-        let Some((_, Ok(manifest))) = manifest else {
-            break;
-        };
-        before = manifest.clone();
     }
     Ok(Err(passed_over))
 }
@@ -738,23 +1090,24 @@ pub(crate) fn reserve_accounts(control: &Connection, dir: &Path, id: TenantId) -
     Ok(())
 }
 
+/// Copie un fichier propre à la sauvegarde `from` à la place `place` de `to`, comparé au manifeste.
 fn copy_checked(
-    from: &Path,
-    to: &Path,
+    from: &Folder,
+    to: &Folder,
+    place: &str,
     expected: &FileEntry,
     stopping: &dyn Fn() -> bool,
 ) -> Result<()> {
-    if let Some(parent) = to.parent() {
-        create_dir(parent)?;
-    }
-    let copied = copy_file(from, to, None, stopping)?;
+    let source = from.file_at(safe(&expected.path)?);
+    let source = source.ctx(format!("{} de la sauvegarde", expected.path))?;
+    let (parent, name) = split(safe(place)?)?;
+    let what = "mise en place d'un fichier restauré";
+    let to = to.make_all(parent).ctx(what)?;
+    let copied = copy_file(source, &to, name, None, stopping)?;
     if copied.whole != expected.blake3 {
         return Err(bad(format!("{} : modifié", expected.path)));
     }
-    match to.parent() {
-        Some(parent) => sync_dir(parent),
-        None => Ok(()),
-    }
+    to.sync().ctx(what)
 }
 
 /// La restauration laisse une trace dans le journal de chaque client. `extra` la complète.

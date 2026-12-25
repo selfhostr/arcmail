@@ -2,7 +2,10 @@
 
 use crate::{Error, MetaDb, PAGE_SIZE, Result, accounts::collect};
 use arcmail_core::BlobHash;
-use rusqlite::{Connection, ErrorCode, backup::Backup, backup::StepResult};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags,
+    backup::{Backup, StepResult},
+};
 use std::{
     fs,
     path::Path,
@@ -221,19 +224,54 @@ impl MetaDb {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
-        let source = self.open_reader()?;
-        {
-            let mut target = Connection::open(&partial)?;
-            // Tout en un pas : un seul instantané, jamais relancé par les écritures.
-            let step = Backup::new(&source, &mut target)?.step(-1)?;
-            if step != StepResult::Done {
-                return Err(Error::Conflict("base occupée pendant la sauvegarde"));
-            }
-        }
+        fs::File::create_new(&partial)?;
+        copy_database(&self.path, &partial.canonicalize()?, &|| true)?;
         fs::File::open(&partial)?.sync_all()?;
         fs::rename(&partial, path)?;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
         Ok(())
     }
+}
+
+/// Copie une base dans `to`, un fichier vide que l'appelant a créé, par un chemin sans aucun lien. À
+/// lui de la rendre durable. Rend faux, copie à jeter, si `keep_going` a dit d'arrêter.
+///
+/// Un seul instantané, que les écritures n'arrêtent pas. Seul ce qui vit dans la base est écrit : ce
+/// que des suppressions ont laissé dans ses pages n'en sort pas.
+pub fn copy_database(
+    from: &Path,
+    to: &Path,
+    keep_going: &(impl Fn() -> bool + Sync),
+) -> Result<bool> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        // Vaut aussi pour la copie : SQLite ouvre les deux avec les mêmes options.
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let source = Connection::open_with_flags(from.canonicalize()?, flags)?;
+    source.busy_timeout(crate::BUSY_TIMEOUT)?;
+    source.execute_batch("PRAGMA cache_size=-65536")?;
+    let to = to.to_str().ok_or(Error::Invalid("chemin de la copie"))?;
+    let copied = stoppable(&source, keep_going, || {
+        source.execute("VACUUM INTO ?1", [to])?;
+        Ok(Some(()))
+    })?;
+    Ok(copied.is_some())
+}
+
+/// Les pages telles quelles, pour une base abîmée que [`copy_database`] refuse : une copie imparfaite
+/// vaut mieux qu'aucune, et son contrôle dira ce qui ne va pas.
+pub fn copy_pages(from: &Path, to: &Path) -> Result<()> {
+    let nofollow = OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let read = nofollow | OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let source = Connection::open_with_flags(from.canonicalize()?, read)?;
+    source.busy_timeout(crate::BUSY_TIMEOUT)?;
+    let write = nofollow | OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let mut target = Connection::open_with_flags(to, write)?;
+    // Tout en un pas : un seul instantané, jamais relancé par les écritures.
+    let step = Backup::new(&source, &mut target)?.step(-1)?;
+    if step != StepResult::Done {
+        return Err(Error::Conflict("base occupée pendant la sauvegarde"));
+    }
+    Ok(())
 }

@@ -4,9 +4,9 @@
 use super::rules::Proof;
 use crate::{
     Result,
-    alerts::AlertKind,
+    alerts::{AlertKind, lock},
     maintenance::{
-        backup::{PackState, sealed_manifest},
+        backup::{FileEntry, Manifest, PackState, sealed_manifest},
         catalog::{Catalog, RawMessage},
         check::Rereader,
     },
@@ -14,10 +14,14 @@ use crate::{
 };
 use arcmail_core::{BlobHash, PackId};
 use arcmail_imap::message_id;
+use arcmail_journal::folder::Folder;
 use arcmail_meta::ArchivedCopy;
 use arcmail_store::pack_file_name;
 use std::{
     collections::{HashMap, HashSet},
+    fs::File,
+    io::Read,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -71,6 +75,9 @@ pub(super) fn verified_backup(
             )));
         }
     };
+    if let Err(e) = restorable(tenant, &dir, &manifest) {
+        return Ok(Err(format!("dernière sauvegarde altérée : {e}")));
+    }
     let entry = manifest.tenants.iter().find(|t| t.id == tenant.id);
     let sound = |state: PackState| state == PackState::Good;
     let Some(entry) = entry.filter(|t| {
@@ -87,6 +94,69 @@ pub(super) fn verified_backup(
         own: entry.open_packs.iter().map(|p| p.id).collect(),
         snapshot: mark.snapshot,
     }))
+}
+
+/// Les bases d'une sauvegarde déjà comparées au manifeste, et ce qu'étaient alors leurs fichiers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Checked {
+    snapshot: String,
+    files: Vec<(u64, u64, i64, i64, u64)>,
+}
+
+/// Une restauration refuse un client dont la base diffère du manifeste, et rien ne s'ouvre sans celle
+/// qui porte les clés : les messages ont beau s'y relire un par un, une telle sauvegarde ne prouve rien.
+/// Les grosses bases ne sont relues qu'une fois par sauvegarde, tant que leurs fichiers ne bougent pas.
+fn restorable(tenant: &Tenant, dir: &Path, manifest: &Manifest) -> Result<(), String> {
+    let base = format!("tenants/{}/meta.sqlite", tenant.id);
+    let dir = Folder::open(dir).map_err(|e| e.to_string())?;
+    let mut opened: Vec<(&FileEntry, File)> = Vec::new();
+    for path in ["control.sqlite", &base] {
+        let entry = manifest.files.iter().find(|f| f.path == path);
+        let entry = entry.ok_or_else(|| format!("{path} : absent du manifeste"))?;
+        let file = dir.file_at(Path::new(path));
+        opened.push((entry, file.map_err(|e| format!("{path} : {e}"))?));
+    }
+    let mut files = Vec::new();
+    for (entry, file) in &opened {
+        let m = file.metadata().map_err(|e| e.to_string())?;
+        if m.len() != entry.size {
+            return Err(format!("{} : modifié", entry.path));
+        }
+        files.push((m.dev(), m.ino(), m.mtime(), m.mtime_nsec(), m.len()));
+    }
+    let now = Checked {
+        snapshot: manifest.snapshot.clone(),
+        files,
+    };
+    let bytes = opened.iter().map(|(e, _)| e.size).sum::<u64>();
+    let always = tenant.shared.config.cleanup.reread_bytes;
+    if bytes > always && lock(&tenant.checked_backup).as_ref() == Some(&now) {
+        return Ok(());
+    }
+    *lock(&tenant.checked_backup) = None;
+    for (entry, file) in opened {
+        let hash = hash(tenant, file).map_err(|e| format!("{} : {e}", entry.path))?;
+        if hash != entry.blake3 {
+            return Err(format!("{} : modifié", entry.path));
+        }
+    }
+    *lock(&tenant.checked_backup) = Some(now);
+    Ok(())
+}
+
+/// Par morceaux : un arrêt n'attend pas la fin d'une base de plusieurs gigaoctets.
+fn hash(tenant: &Tenant, mut file: File) -> std::io::Result<BlobHash> {
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        if tenant.shared.maintenance.is_stopping() {
+            return Err(std::io::Error::other("arrêt demandé"));
+        }
+        let before = hasher.count();
+        hasher.update_reader((&mut file).take(64 * 1024 * 1024))?;
+        if hasher.count() == before {
+            return Ok(BlobHash(*hasher.finalize().as_bytes()));
+        }
+    }
 }
 
 /// Un message relu : ses octets et leur empreinte.

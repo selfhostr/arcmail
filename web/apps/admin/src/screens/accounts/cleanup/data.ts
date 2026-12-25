@@ -61,3 +61,7 @@ export function keptByPreview(preview: CleanupPreview): Record<string, number> {
   }
   return all;
 }
+
+/** Les dossiers laissés de côté parce que rien ne dit qu'ils sont à la personne. */
+export const sharedFolders = (preview: CleanupPreview): string[][] =>
+  preview.folders.filter((f) => (f.kept.shared ?? 0) > 0).map((f) => f.path);

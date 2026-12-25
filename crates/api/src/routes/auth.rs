@@ -37,7 +37,7 @@ pub(crate) struct SetupRequest {
     token: String,
     #[schema(example = "admin@example.ch")]
     login: String,
-    /// Dix caractères au moins.
+    /// Douze caractères au moins.
     password: String,
 }
 

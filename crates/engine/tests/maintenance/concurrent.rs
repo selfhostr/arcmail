@@ -93,7 +93,7 @@ fn maintenance_runs_while_everything_else_does() {
         let source = MasterKeySource::Value(Secret::new(key.expose().to_owned()));
         let name = Some(snapshot.name.as_str());
         let check = verify_backup(&root(), copies.path(), name, source).unwrap();
-        assert!(check.is_faithful(), "{check:?}");
+        assert!(is_sound(&check), "{check:?}");
     }
     drop(t);
     let w = w.reopen_with(small);

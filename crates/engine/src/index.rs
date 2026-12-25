@@ -11,9 +11,11 @@ use crate::{
     tenant::{Chore, Tenant},
     texts::{Flag, Todo},
 };
-use arcmail_core::{AccountId, ArchiveId, MessageId, PartInfo, PartKind};
+use arcmail_core::{AccountId, ArchiveId, BlobHash, MessageId, PartInfo, PartKind};
 use arcmail_meta::{IndexItem, IndexReason, MessageDetail};
-use arcmail_search::{IndexAttachment, IndexDoc, IndexOptions, Location, SearchError, SearchIndex};
+use arcmail_search::{
+    IndexAttachment, IndexDoc, IndexOptions, Location, MAX_ATTACHMENTS, SearchError, SearchIndex,
+};
 use rayon::prelude::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -25,7 +27,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Repère de l'index une fois que tous les messages existants ont été remis en file. Un index
@@ -43,6 +45,8 @@ static INDEXING: Mutex<()> = Mutex::new(());
 /// Essais pour effacer les anciens segments, soit cinq minutes : la fusion d'un gros index dure.
 const COMPACT_ATTEMPTS: u32 = 3000;
 const COMPACT_PAUSE: Duration = Duration::from_millis(100);
+/// Attente d'un lot entier de textes extraits. Une seule pièce peut en prendre quarante.
+const MAX_TEXT_WAIT: Duration = Duration::from_secs(10);
 
 pub(crate) struct IndexSlot {
     dir: PathBuf,
@@ -52,6 +56,8 @@ pub(crate) struct IndexSlot {
     rebuilds: AtomicU64,
     compactions: AtomicU32,
     stepping: Mutex<()>,
+    /// Depuis quand des textes extraits attendent d'être indexés.
+    waiting: Mutex<Option<Instant>>,
     hints: Mutex<Hints>,
 }
 
@@ -101,6 +107,7 @@ impl IndexSlot {
             rebuilds: AtomicU64::new(0),
             compactions: AtomicU32::new(0),
             stepping: Mutex::default(),
+            waiting: Mutex::default(),
             hints: Mutex::default(),
         }
     }
@@ -125,6 +132,11 @@ impl IndexSlot {
         hints.bytes -= body.len();
         HINT_BYTES.fetch_sub(body.len(), Ordering::Relaxed);
         Some(body)
+    }
+
+    /// Des textes extraits attendent qu'un lot se forme.
+    pub fn is_waiting(&self) -> bool {
+        lock(&self.waiting).is_some()
     }
 
     /// Change quand l'index repart de zéro. Une lecture en plusieurs pages compare avant et après.
@@ -323,10 +335,14 @@ impl Tenant {
 
     /// Chaque validation coûte plusieurs attentes du disque. Tant que l'extraction avance, les
     /// messages qui n'attendent que le texte de leurs pièces patientent jusqu'à former un lot
-    /// entier ; chaque pas d'extraction réveille l'index.
+    /// entier, dix secondes au plus ; chaque pas d'extraction réveille l'index.
     fn waits_for_texts(&self, items: &[IndexItem], batch: u32) -> Result<bool> {
         let full = u32::try_from(items.len()).unwrap_or(u32::MAX) >= batch;
+        let mut waiting = lock(&self.index.waiting);
+        // Vidé d'abord : seul un pas qui attend encore garde son heure.
+        let since = waiting.take();
         if full
+            || since.is_some_and(|s| s.elapsed() >= MAX_TEXT_WAIT)
             || items
                 .iter()
                 .any(|i| i.reason != IndexReason::AttachmentText)
@@ -339,7 +355,9 @@ impl Tenant {
             .list()
             .iter()
             .any(|a| a.kind == AlertKind::ExtractionUnavailable);
-        Ok(!stuck && self.texts.backlog()? > 0)
+        let waits = !stuck && self.texts.backlog()? > 0;
+        *waiting = waits.then(|| since.unwrap_or_else(Instant::now));
+        Ok(waits)
     }
 
     /// Fait quitter le disque aux mots des messages supprimés. Rend vrai s'il faut y revenir.
@@ -373,6 +391,10 @@ impl Tenant {
         if item.reason == IndexReason::Removed {
             return gone;
         }
+        let Some(weight) = self.meta.message_weight(item.message)? else {
+            return gone;
+        };
+        let _room = self.shared.preparing.take(weight.raw_size);
         let Some(detail) = self.meta.message(item.message)? else {
             // Plus dans aucune archive visible.
             return gone;
@@ -390,9 +412,20 @@ impl Tenant {
         };
         let mut todos = Vec::new();
         let mut attachments = Vec::new();
-        for part in detail.info.parts.iter().filter(|p| searchable(p)) {
-            let text = self.texts.get(&part.hash)?;
-            if text.is_none() && self.wants_extraction(&part.hash)? {
+        // Rien au-delà de ce que l'index garde : un expéditeur choisit combien de pièces il joint, et la
+        // même archive de quelques octets, jointe des milliers de fois, donnait des Go de texte.
+        let mut budget = self.index.options.max_attachment_text_bytes;
+        let parts = detail.info.parts.iter().filter(|p| searchable(p));
+        for part in parts.take(MAX_ATTACHMENTS) {
+            let (text, known) = if budget > 0 {
+                let text = self.texts.get(&part.hash)?;
+                let known = text.is_some();
+                (text, known)
+            } else {
+                (None, self.texts.has(&part.hash)?)
+            };
+            budget = budget.saturating_sub(text.as_ref().map_or(0, String::len));
+            if !known && self.wants_extraction(part, item.reason == IndexReason::New)? {
                 todos.push(Todo {
                     message: detail.id,
                     ordinal: part.ordinal,
@@ -441,12 +474,16 @@ impl Tenant {
         })
     }
 
-    /// Texte du corps, relu dans l'archive.
+    /// Texte du corps, relu dans l'archive. Les pièces jointes ne sont pas relues.
     pub(crate) fn body_text(&self, detail: &MessageDetail) -> Result<String> {
-        let raw = self.restore(detail)?;
-        let parsed = catch_unwind(AssertUnwindSafe(|| arcmail_mime::inspect(&raw).body_text));
-        // L'échec d'analyse a déjà levé une alerte à l'archivage.
-        Ok(parsed.unwrap_or_default())
+        self.rebuild(detail, |recipe| {
+            let fetch = |hash: &BlobHash| self.packs.read(&self.meta, hash);
+            let parsed = catch_unwind(AssertUnwindSafe(|| {
+                arcmail_mime::body_from_recipe(recipe, fetch)
+            }));
+            // L'échec d'analyse a déjà levé une alerte à l'archivage.
+            parsed.unwrap_or_else(|_| Ok(String::new()))
+        })
     }
 }
 
@@ -487,4 +524,172 @@ fn to_document(
         body,
         attachments,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AccountSettings, Engine, EngineConfig, NewArchive, TenantHandle};
+    use arcmail_control::{Access, MasterKeySource, NewUser, PasswordParams, Role};
+    use arcmail_core::{FolderPath, IncomingMessage, IngestSink, Origin};
+    use arcmail_meta::{Extraction, ExtractionState};
+
+    fn world(dir: &std::path::Path) -> (Engine, TenantHandle, Access, AccountId, ArchiveId) {
+        let config = EngineConfig {
+            password_params: PasswordParams::new(8, 1, 1, None).unwrap(),
+            scheduler_tick: None,
+            min_free_bytes: 0,
+            ..EngineConfig::default()
+        };
+        let key = MasterKeySource::from_vars(dir, |_| None);
+        let engine = Engine::open(dir, key, config).unwrap();
+        let operator = Access::local_operator();
+        let id = engine.create_tenant(&operator, "A").unwrap();
+        let (login, password) = ("admin", "un mot de passe d'essai");
+        let user = NewUser { login, password };
+        let control = engine.control();
+        control
+            .create_tenant_user(&operator, id, user, Role::Admin, &[])
+            .unwrap();
+        let session = control.login(login, password, "essai").unwrap();
+        let admin = control.authenticate(session.secret.expose()).unwrap();
+        let tenant = engine.tenant(&admin, id).unwrap();
+        let settings = AccountSettings {
+            name: "a".into(),
+            address: "a@example.ch".into(),
+            server: None,
+        };
+        let account = tenant.create_account(&admin, &settings, None).unwrap();
+        let archive = NewArchive {
+            name: "a".into(),
+            ..Default::default()
+        };
+        let archive = tenant.create_archive(&admin, account, &archive).unwrap();
+        (engine, tenant, admin, account, archive)
+    }
+
+    async fn put(
+        tenant: &TenantHandle,
+        admin: &Access,
+        archive: ArchiveId,
+        raw: String,
+    ) -> MessageId {
+        let incoming = IncomingMessage {
+            raw: raw.into_bytes(),
+            origin: Origin::Import {
+                reference: "1".into(),
+            },
+            internal_date: None,
+            flags: Vec::new(),
+        };
+        let folder = FolderPath(vec!["INBOX".into()]);
+        let sink = tenant.sink(admin).unwrap();
+        let batch = vec![incoming];
+        sink.ingest(archive, &folder, batch, Vec::new(), None)
+            .await
+            .unwrap();
+        tenant.run_pending(admin).unwrap();
+        tenant.0.meta.index_slice(0, 1).unwrap().messages[0].0
+    }
+
+    /// Une petite pièce n'a pas son propre contenu dans un pack : la lire coûte le message entier. Une
+    /// fois pour toutes, pas une fois par pièce.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn small_pieces_come_from_one_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_engine, tenant, admin, _, archive) = world(dir.path());
+        let part = |n: usize| {
+            format!("--b\r\nContent-Type: text/plain; name=\"{n}.txt\"\r\n\r\npiece {n}\r\n")
+        };
+        let parts: String = (0..700).map(part).collect();
+        let raw = format!("Content-Type: multipart/mixed; boundary=b\r\n\r\n{parts}--b--\r\n");
+        let message = put(&tenant, &admin, archive, raw).await;
+        let open = || tenant.0.open_message(message).unwrap().unwrap();
+        let first = open();
+        assert_eq!(first.pieces(), MAX_ATTACHMENTS);
+        assert!(Arc::ptr_eq(&first, &open()));
+        assert_eq!(tenant.0.texts.backlog().unwrap(), 0);
+        let kept = tenant.0.meta.message(message).unwrap().unwrap().info.parts;
+        let known = |n: usize| tenant.0.meta.extraction(kept[n].hash).unwrap().is_some();
+        assert!(known(0) && known(499) && !known(500));
+    }
+
+    /// Le texte extrait d'un mail ordinaire n'attend pas la fin d'un mail lourd.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn extracted_text_does_not_wait_for_the_whole_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_engine, tenant, admin, _, archive) = world(dir.path());
+        let raw = "Subject: S\r\n\r\ncorps\r\n".to_owned();
+        let message = put(&tenant, &admin, archive, raw).await;
+        let item = |reason| IndexItem {
+            message,
+            reason,
+            generation: 0,
+        };
+        let waits = |reason| tenant.0.waits_for_texts(&[item(reason)], 500).unwrap();
+        assert!(!waits(IndexReason::AttachmentText));
+        let todo = Todo {
+            message,
+            ordinal: 0,
+            hash: BlobHash([7; 32]),
+        };
+        tenant.0.texts.add_todos(&[todo]).unwrap();
+        assert!(waits(IndexReason::AttachmentText));
+        assert!(waits(IndexReason::AttachmentText));
+        *lock(&tenant.0.index.waiting) = Instant::now().checked_sub(MAX_TEXT_WAIT);
+        assert!(!waits(IndexReason::AttachmentText));
+        // Puis un nouveau lot se forme.
+        assert!(waits(IndexReason::AttachmentText));
+        assert!(!waits(IndexReason::New));
+    }
+
+    /// Des centaines de pièces, dont mille fois la même : ni plus de texte ni plus de pièces en mémoire que
+    /// l'index n'en garde, et rien de plus à extraire.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_brings_no_more_text_than_the_index_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_engine, tenant, admin, account, archive) = world(dir.path());
+        const TEXT: usize = 60_000;
+        let part = |n: usize| {
+            let text = format!("piece{n} ").repeat(TEXT / 8);
+            format!(
+                "--b\r\nContent-Type: text/plain; name=\"{n}.txt\"\r\nContent-Disposition: attachment; filename=\"{n}.txt\"\r\n\r\n{text}\r\n"
+            )
+        };
+        // Quarante pièces différentes, puis la première encore et encore.
+        let parts: String = (0..600).map(|n| part(if n < 40 { n } else { 0 })).collect();
+        let raw = format!(
+            "Subject: S\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n{parts}--b--\r\n"
+        );
+        let message = put(&tenant, &admin, archive, raw).await;
+        // Sans extracteur ici : les textes sont rangés comme il l'aurait fait.
+        let detail = tenant.0.meta.message(message).unwrap().unwrap();
+        for part in detail.info.parts.iter().filter(|p| searchable(p)) {
+            let text = "x".repeat(TEXT);
+            tenant.0.texts.put(&part.hash, &text).unwrap();
+            let done = Extraction {
+                hash: part.hash,
+                state: ExtractionState::Done,
+                reason: None,
+                extractor_version: u32::MAX,
+                at: detail.instances[0].archived_at,
+            };
+            tenant.0.meta.set_extraction(&done).unwrap();
+        }
+        let item = IndexItem {
+            message,
+            reason: IndexReason::AttachmentText,
+            generation: 0,
+        };
+        let accounts = HashMap::from([(archive, account)]);
+        let Outcome::Index(doc, wanted) = tenant.0.document(&item, &accounts).unwrap() else {
+            panic!("le message est dans l'archive");
+        };
+        assert_eq!(doc.attachments.len(), MAX_ATTACHMENTS);
+        let text: usize = doc.attachments.iter().map(|a| a.text.len()).sum();
+        let limit = tenant.0.index.options.max_attachment_text_bytes;
+        assert!(text >= limit && text < limit + 2 * TEXT, "{text}");
+        // Un texte gardé mais pas relu n'est pas redemandé : l'extraction tournerait sans fin.
+        assert!(wanted.is_empty(), "{}", wanted.len());
+    }
 }

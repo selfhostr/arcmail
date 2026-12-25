@@ -19,6 +19,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 rand.workspace = true
+# Dossier externe des sceaux : ouvrir et effacer sans suivre de lien. Déjà employée par arcmail-engine.
+rustix = { version = "1.1.6", features = ["fs"] }
 # SHA-256 : seule empreinte que toute autorité RFC 3161 et `openssl ts` acceptent.
 sha2 = "0.11.3"
 

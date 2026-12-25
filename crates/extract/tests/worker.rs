@@ -14,7 +14,8 @@ fn main() -> ExitCode {
     if std::env::args_os().nth(1).is_some_and(|a| a == WORKER_ARG) {
         return run_worker();
     }
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
+        ("the_kernel_takes_it_first", the_kernel_takes_it_first),
         ("same_results_as_in_process", same_results_as_in_process),
         ("killed_child_is_failed", killed_child_is_failed),
         (
@@ -33,6 +34,25 @@ fn main() -> ExitCode {
         println!("test {name} ... ok");
     }
     ExitCode::SUCCESS
+}
+
+/// Dans un conteneur à court de mémoire, le noyau doit tuer l'extraction, pas le serveur.
+fn the_kernel_takes_it_first() {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(WORKER_ARG)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let path = format!("/proc/{}/oom_score_adj", child.id());
+    let started = Instant::now();
+    let read = || std::fs::read_to_string(&path).unwrap();
+    while read().trim() != "1000" && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let score = read();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(score.trim(), "1000");
 }
 
 fn shell(script: &str, limits: Limits) -> ExtractWorker {

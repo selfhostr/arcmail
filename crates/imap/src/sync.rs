@@ -1,13 +1,13 @@
 use crate::{
     CancelToken, FolderFilter, FolderInfo, ImapConfig, ImapError, SpecialUse,
-    download::{Download, DownloadError, Selection, download},
+    download::{Download, DownloadError, Selection, download, uid_set},
     pipeline::{Abort, Batch, Budget, Delivery, Pipeline, Reservation, Signal, lock},
-    planner::Planner,
-    session::{Selected, Session},
+    planner::{Kept, Planner},
+    session::{FolderStatus, Selected, Session},
     wire::WireError,
 };
 use arcmail_core::{
-    ArchiveId, Checkpoint, FolderPath, IngestOutcome, IngestSink, Origin, SinkError,
+    ArchiveId, Checkpoint, FolderPath, IngestOutcome, IngestSink, Likeness, Origin, SinkError,
 };
 use std::{
     collections::{HashSet, VecDeque},
@@ -22,6 +22,14 @@ use tokio::sync::watch;
 /// Coupures sur un message demandé seul avant de l'enregistrer en échec ; aussi le nombre de
 /// changements d'UIDVALIDITY tolérés.
 const POISON: u32 = 3;
+/// Lectures abandonnées pour lenteur, sans une seule réussie entre elles, avant de laisser un dossier au
+/// passage suivant. Deux messages fautifs de suite, et le lot où ils étaient, ne l'atteignent pas.
+const SLOW: u32 = 2 * POISON + 2;
+/// Derniers UID archivés où chercher un message encore sur le serveur, page par page.
+const WITNESSES: u32 = 200;
+const PAGE: usize = 50;
+/// Messages comparés à l'archive, à chaque ouverture d'un dossier.
+const SHOWN: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderReport {
@@ -38,10 +46,13 @@ pub struct FolderReport {
     pub failed: u64,
     /// Messages supprimés du serveur entre la recherche et la lecture.
     pub vanished: u64,
-    /// Messages archivés alors que leur taille diffère de RFC822.SIZE (deux lectures identiques).
+    /// Messages archivés tels quels alors que leur taille diffère de RFC822.SIZE, ou qu'ils contiennent un
+    /// octet nul, interdit en IMAP (deux lectures identiques).
     /// Un contenu déjà connu du sink n'est pas recompté : il l'a été à sa première arrivée.
     pub size_mismatches: u64,
     pub bytes: u64,
+    /// Le serveur a donné à d'autres messages des UID déjà traités : le dossier a été relu en entier.
+    pub rewound: bool,
     /// Le dossier n'a pas été synchronisé jusqu'au bout.
     pub error: Option<String>,
     pub done: bool,
@@ -61,6 +72,7 @@ impl FolderReport {
             vanished: 0,
             size_mismatches: 0,
             bytes: 0,
+            rewound: false,
             error: None,
             done: false,
         }
@@ -75,6 +87,8 @@ pub struct SyncReport {
     /// Plus grand volume de messages téléchargés et pas encore durables.
     pub peak_buffered_bytes: u64,
     pub cancelled: bool,
+    /// La connexion n'a pas survécu à la demande d'états : ne plus la faire à ce serveur.
+    pub status_unusable: bool,
     /// Erreur qui a arrêté ou amputé la synchronisation entière.
     pub error: Option<ImapError>,
 }
@@ -114,8 +128,15 @@ pub struct ConnectionInfo {
     pub folders: Vec<FolderInfo>,
 }
 
-/// Se connecte, s'authentifie et liste les dossiers, sans réessayer.
+/// Se connecte, s'authentifie et liste les dossiers, sans réessayer. Quelqu'un attend la réponse :
+/// `config.test_timeout` borne le tout.
 pub async fn test_connection(config: &ImapConfig) -> Result<ConnectionInfo, ImapError> {
+    tokio::time::timeout(config.test_timeout, try_connection(config))
+        .await
+        .unwrap_or_else(|_| Err(ImapError::Connect("le serveur est trop lent".into())))
+}
+
+async fn try_connection(config: &ImapConfig) -> Result<ConnectionInfo, ImapError> {
     let mut session = Session::connect(config, &CancelToken::new()).await?;
     let listing = session.list().await?;
     let mut capabilities: Vec<String> = session.capabilities.iter().cloned().collect();
@@ -239,7 +260,7 @@ pub async fn sync_archive<S: IngestSink>(
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> SyncReport {
     let mut report = SyncReport::default();
-    let (first, listed, unreadable) = match open_and_list(config, cancel, progress).await {
+    let (mut first, listed, unreadable) = match open_and_list(config, cancel, progress).await {
         Ok(v) => v,
         Err(e) => {
             report.cancelled = cancel.is_cancelled();
@@ -254,7 +275,14 @@ pub async fn sync_archive<S: IngestSink>(
     let mut folders = Vec::new();
     let mut reports = Vec::new();
     let mut queue = VecDeque::new();
-    for folder in listed.into_iter().filter(|f| filter.matches(f)) {
+    for (at, folder) in listed.into_iter().enumerate() {
+        // Des milliers de dossiers et de motifs ne doivent pas retenir un fil de l'exécuteur.
+        if at % 32 == 31 {
+            tokio::task::yield_now().await;
+        }
+        if !filter.matches(&folder) {
+            continue;
+        }
         let mut entry = FolderReport::new(&folder);
         if paths.insert(folder.path.clone()) {
             queue.push_back(folders.len());
@@ -265,11 +293,35 @@ pub async fn sync_archive<S: IngestSink>(
         folders.push(folder);
     }
 
+    let mut sessions = Vec::new();
+    if config.trust_status {
+        match quiet_folders(&mut first, archive, sink, &folders, &queue).await {
+            Ok(quiet) => {
+                queue.retain(|index| !quiet.contains(index));
+                for index in quiet {
+                    reports[index].done = true;
+                }
+                sessions.push(Some(first));
+            }
+            Err(WireError::Cancelled) => {
+                report.cancelled = true;
+                return report;
+            }
+            Err(e) => {
+                // Tout s'ouvre alors comme avant, sur une autre connexion.
+                tracing::warn!(error = %e, "états des dossiers illisibles");
+                report.status_unusable = true;
+                sessions.push(None);
+            }
+        }
+    } else {
+        sessions.push(Some(first));
+    }
+
     // Une connexion par dossier s'ouvre tout de suite, une à une : au premier refus on s'en tient
     // là. Les autres ne s'ouvrent que si un dossier a des lots en attente.
     let limit = config.connections.clamp(1, 16);
     let eager = limit.min(queue.len().max(1));
-    let mut sessions = vec![Some(first)];
     let mut refused = false;
     while sessions.len() < eager && !refused {
         match Session::connect(config, cancel).await {
@@ -280,11 +332,16 @@ pub async fn sync_archive<S: IngestSink>(
             }
         }
     }
-    let opened = sessions.len();
+    let opened = sessions.iter().flatten().count();
     progress(Progress::Listed {
         folders: folders.len(),
         connections: opened,
     });
+    for done in reports.iter().filter(|r| r.done) {
+        progress(Progress::FolderFinished {
+            report: done.clone(),
+        });
+    }
     if !refused {
         sessions.resize_with(limit, || None);
     }
@@ -316,7 +373,8 @@ pub async fn sync_archive<S: IngestSink>(
         .map(|(i, session)| worker(&shared, session, i == 0));
     futures::future::join_all(workers).await;
 
-    report.connections = shared.connections.load(Ordering::SeqCst);
+    // La première a servi, même si elle n'a pas survécu.
+    report.connections = shared.connections.load(Ordering::SeqCst).max(1);
     report.peak_buffered_bytes = shared.budget.peak();
     report.cancelled = cancel.is_cancelled();
     report.error = lock(&shared.fatal).clone();
@@ -334,6 +392,45 @@ pub async fn sync_archive<S: IngestSink>(
         }
     }
     report
+}
+
+/// Dossiers de la file où rien ne peut être neuf : même numérotation, aucun échec à retenter, et soit
+/// aucun message ni UID redonné, soit un prochain UID qui suit exactement le dernier archivé. Tout autre cas, même
+/// étrange, s'ouvre : `EXAMINE` décide alors sur l'état du moment. Un message arrivé juste après cette
+/// demande est pour le passage suivant.
+async fn quiet_folders<S: IngestSink>(
+    session: &mut Session,
+    archive: ArchiveId,
+    sink: &S,
+    folders: &[FolderInfo],
+    queue: &VecDeque<usize>,
+) -> Result<HashSet<usize>, WireError> {
+    let mut known = Vec::new();
+    for &index in queue {
+        match sink.folder_state(archive, &folders[index].path).await {
+            Ok(state) if state.failed_uids.is_empty() => {
+                known.extend(state.checkpoint.map(|c| (index, c)));
+            }
+            Ok(_) => {}
+            // Le passage sur ce dossier dira ce qui ne va pas.
+            Err(_) => return Ok(HashSet::new()),
+        }
+    }
+    let names: Vec<&str> = known
+        .iter()
+        .map(|(index, _)| folders[*index].wire_name.as_str())
+        .collect();
+    let statuses = session.statuses(&names).await?;
+    let quiet = |(index, checkpoint): &(usize, Checkpoint), status: Option<FolderStatus>| {
+        let status = status?;
+        let up_to_date = checkpoint.last_uid.checked_add(1) == Some(status.uid_next);
+        let same = status.uid_validity == checkpoint.uid_validity;
+        // Vide, mais prêt à redonner des UID déjà vus : à dire avant que du courrier n'arrive dessus.
+        let empty = status.messages == 0 && status.uid_next > checkpoint.last_uid;
+        (same && (empty || up_to_date)).then_some(*index)
+    };
+    let pairs = known.iter().zip(statuses);
+    Ok(pairs.filter_map(|(k, status)| quiet(k, status)).collect())
 }
 
 /// Une connexion du compte.
@@ -485,8 +582,8 @@ async fn help<S: IngestSink>(
     }
     let mut worked = false;
     while !shared.stopped() {
-        let Some((batch, reservation)) = pipeline.claim(&shared.budget, shared.config.batch_bytes)
-        else {
+        let unknown = shared.config.max_message_bytes;
+        let Some((batch, reservation)) = pipeline.claim(&shared.budget, unknown) else {
             break;
         };
         let Some(session) = link.session.as_mut() else {
@@ -496,7 +593,7 @@ async fn help<S: IngestSink>(
         match run_batch(shared, session, pipeline, batch, reservation).await {
             Ok(()) => link.failures = 0,
             Err(error) => {
-                helper_failed(shared, link, error).await;
+                helper_failed(shared, link, error.into()).await;
                 break;
             }
         }
@@ -525,7 +622,7 @@ async fn run_batch<S: IngestSink>(
     pipeline: &Pipeline,
     mut batch: Batch,
     mut reservation: Reservation,
-) -> Result<(), ImapError> {
+) -> Result<(), WireError> {
     let selection = Selection {
         uid_validity: pipeline.uid_validity,
         start: pipeline.start,
@@ -551,6 +648,10 @@ async fn run_batch<S: IngestSink>(
             pipeline.abort(Abort::Folder(reason));
             Ok(())
         }
+        Err(DownloadError::Sink(e)) => {
+            pipeline.abort(sink_abort(e));
+            Ok(())
+        }
         Err(DownloadError::Wire(e)) => {
             drop(reservation);
             let cancelled = matches!(e, WireError::Cancelled);
@@ -558,6 +659,12 @@ async fn run_batch<S: IngestSink>(
                 if !cancelled {
                     pipeline.split(batch);
                 }
+            } else if matches!(e, WireError::TooLarge(n) if n <= shared.config.max_message_bytes)
+                && batch.uids[0].1.is_some()
+            {
+                // Bien plus gros qu'annoncé, mais permis : redemandé avec la place qu'il lui faut.
+                batch.uids[0].1 = None;
+                pipeline.requeue(batch);
             } else if let WireError::TooLarge(n) = e {
                 let reason = format!(
                     "message trop gros : le serveur annonce {n} octets (limite {})",
@@ -573,7 +680,7 @@ async fn run_batch<S: IngestSink>(
                     pipeline.requeue(batch);
                 }
             }
-            Err(e.into())
+            Err(e)
         }
     }
 }
@@ -682,6 +789,100 @@ fn sink_abort(e: SinkError) -> Abort {
     }
 }
 
+/// De quoi juger un point de reprise.
+struct Doubt<'a> {
+    wire_name: &'a str,
+    selected: &'a Selected,
+    last_uid: u32,
+    /// Derniers UID archivés, du plus grand au plus petit.
+    archived: &'a [u32],
+}
+
+/// Le serveur a-t-il donné à d'autres messages des UID déjà traités, comme après la restauration d'une
+/// sauvegarde ? `Some(true)` : son prochain UID le dit. `Some(false)` : un UID archivé porte un autre
+/// message.
+async fn reused<S: IngestSink>(
+    shared: &Shared<'_, S>,
+    link: &mut Link,
+    doubt: &Doubt<'_>,
+    kept: &Kept<'_, S>,
+    attempts: &mut Attempts,
+) -> Result<Option<bool>, Abort> {
+    let mut open = true;
+    loop {
+        connected(shared, link, attempts).await?;
+        let Some(session) = link.session.as_mut() else {
+            continue;
+        };
+        let answer = async {
+            // Une autre connexion : le dossier est à rouvrir.
+            if !open {
+                let selected = session.examine(doubt.wire_name).await?;
+                let selected = selected.map_err(DownloadError::Folder)?;
+                if selected.uid_validity != doubt.selected.uid_validity {
+                    return Ok(Err(Abort::Renumbered));
+                }
+            }
+            ask_reused(session, doubt, kept).await.map(Ok)
+        };
+        match answer.await {
+            Ok(answer) => return answer,
+            Err(DownloadError::Folder(reason)) => return Err(Abort::Folder(reason)),
+            Err(DownloadError::Sink(e)) => return Err(sink_abort(e)),
+            Err(DownloadError::Wire(WireError::Cancelled)) => return Err(Abort::Stopped),
+            Err(DownloadError::Wire(e)) => {
+                (link.session, open) = (None, false);
+                attempts.failed(shared, false, e.into()).await?;
+            }
+        }
+    }
+}
+
+async fn ask_reused<S: IngestSink>(
+    session: &mut Session,
+    doubt: &Doubt<'_>,
+    kept: &Kept<'_, S>,
+) -> Result<Option<bool>, DownloadError> {
+    let next = doubt.selected.uid_next;
+    if let Some(next) = next.filter(|n| (1..=doubt.last_uid).contains(n)) {
+        let above = session.uid_search(&format!("{next}:*")).await?;
+        let above = above.map_err(DownloadError::Folder)?;
+        // Des messages au-delà : il annonce n'importe quoi, et ne prouve rien.
+        if above.iter().all(|uid| *uid < next) {
+            return Ok(Some(true));
+        }
+    }
+    // Assez de messages sont arrivés depuis pour que rien n'y paraisse. Les UID réutilisés finissent au
+    // dernier archivé : le plus grand qui soit encore sur le serveur suffit à le dire. À trancher
+    // maintenant : une fois le courrier neuf archivé au-dessus, plus rien ne le montrerait.
+    let present = doubt.selected.exists > 0;
+    for page in doubt.archived.chunks(PAGE).filter(|_| present) {
+        let (Some(high), Some(low)) = (page.first(), page.last()) else {
+            continue;
+        };
+        let present = session.uid_search(&format!("{low}:{high}")).await?;
+        let present = present.map_err(DownloadError::Folder)?;
+        let there = page.iter().filter(|u| present.binary_search(u).is_ok());
+        let mut asked: Vec<u32> = there.copied().take(SHOWN).collect();
+        if asked.is_empty() {
+            continue;
+        }
+        asked.sort_unstable();
+        let mut described = session.describe(&uid_set(&asked)).await?;
+        // Un message que le serveur ne sait pas décrire ne doit pas cacher les autres.
+        for uid in asked {
+            if !described.iter().any(|d| d.uid == uid) {
+                described.extend(session.describe(&uid.to_string()).await?);
+            }
+        }
+        described.sort_unstable_by_key(|d| d.uid);
+        let known = kept.compare(described).await?;
+        let other = known.values().any(|l| *l == Likeness::Other);
+        return Ok(other.then_some(false));
+    }
+    Ok(None)
+}
+
 /// Un passage sur un dossier, du checkpoint à la fin.
 async fn pass<S: IngestSink>(
     shared: &Shared<'_, S>,
@@ -711,9 +912,47 @@ async fn pass<S: IngestSink>(
         }
     };
 
-    let same = state
+    let archived = shared
+        .sink
+        .archived_uids(
+            shared.archive,
+            &folder.path,
+            selected.uid_validity,
+            WITNESSES,
+        )
+        .await
+        .map_err(sink_abort)?;
+    let kept = Kept {
+        sink: shared.sink,
+        archive: shared.archive,
+        folder: &folder.path,
+        uid_validity: selected.uid_validity,
+        highest: archived.first().copied().unwrap_or(0),
+    };
+    let mut same = state
         .checkpoint
         .filter(|c| c.uid_validity == selected.uid_validity);
+    let last_uid = same.map_or(0, |c| c.last_uid);
+    if last_uid > 0 {
+        let doubt = Doubt {
+            wire_name: &folder.wire_name,
+            selected: &selected,
+            last_uid,
+            archived: &archived,
+        };
+        let certain = reused(shared, link, &doubt, &kept, &mut attempts).await?;
+        if let Some(certain) = certain
+            && shared
+                .sink
+                .rewind(shared.archive, &folder.path, certain)
+                .await
+                .map_err(sink_abort)?
+        {
+            tracing::warn!("le serveur a réutilisé des UID : dossier relu en entier");
+            shared.update(index, |r| r.rewound = true);
+            same = None;
+        }
+    }
     let start = same.map_or(0, |c| c.last_uid);
     if same.is_none() {
         // Note le dossier (même vide) et invalide les anciens échecs.
@@ -740,6 +979,12 @@ async fn pass<S: IngestSink>(
     // Au-delà du checkpoint, la recherche des nouveaux les trouvera : les reprendre ici ferait
     // sauter ceux d'avant.
     retry.retain(|uid| *uid <= start);
+    // Une fois par jour, ceux qu'on ne retente plus.
+    let mut again = HashSet::new();
+    if same.is_some() && !shared.config.trust_status {
+        again.extend(state.given_up.into_iter().filter(|uid| *uid <= start));
+        retry.extend(&again);
+    }
 
     let pipeline = Arc::new(Pipeline::new(
         index,
@@ -747,11 +992,11 @@ async fn pass<S: IngestSink>(
         start,
         shared.signal.clone(),
     ));
-    let planner = Planner::new(&selected, start, retry);
+    let planner = Planner::new(&selected, start, retry, again);
     lock(&shared.active).push(pipeline.clone());
     // Le lot suivant se télécharge pendant que le précédent s'écrit.
     futures::future::join(
-        drive(shared, link, &pipeline, planner, attempts),
+        drive(shared, link, &pipeline, planner, &kept, attempts),
         commit(shared, &pipeline),
     )
     .await;
@@ -767,11 +1012,13 @@ async fn drive<S: IngestSink>(
     link: &mut Link,
     pipeline: &Pipeline,
     mut planner: Planner,
+    kept: &Kept<'_, S>,
     mut attempts: Attempts,
 ) {
     let folder = &shared.folders[pipeline.index];
     // Assez de lots d'avance pour toutes les connexions, sans tout planifier d'un coup.
     let ahead = shared.config.connections.clamp(1, 16) * 4;
+    let mut slow = 0;
     while pipeline.aborted().is_none() && !pipeline.finished() {
         let mut changes = shared.signal.subscribe();
         if shared.stopped() {
@@ -802,7 +1049,8 @@ async fn drive<S: IngestSink>(
             continue;
         };
         let result = if !pipeline.is_planned() && pipeline.outstanding() < ahead {
-            match planner.step(session, shared.config, pipeline).await {
+            let step = planner.step(session, shared.config, pipeline, kept);
+            match step.await {
                 Ok(seen) => {
                     shared.update(pipeline.index, |r| r.seen += seen);
                     Ok(())
@@ -810,10 +1058,11 @@ async fn drive<S: IngestSink>(
                 Err(DownloadError::Folder(reason)) => {
                     return pipeline.abort(Abort::Folder(reason));
                 }
-                Err(DownloadError::Wire(e)) => Err(e.into()),
+                Err(DownloadError::Sink(e)) => return pipeline.abort(sink_abort(e)),
+                Err(DownloadError::Wire(e)) => Err(e),
             }
         } else if let Some((batch, reservation)) =
-            pipeline.claim(&shared.budget, shared.config.batch_bytes)
+            pipeline.claim(&shared.budget, shared.config.max_message_bytes)
         {
             run_batch(shared, session, pipeline, batch, reservation).await
         } else {
@@ -821,12 +1070,19 @@ async fn drive<S: IngestSink>(
             continue;
         };
         match result {
-            Ok(()) => attempts.0 = 0,
-            Err(ImapError::Cancelled) => return pipeline.abort(Abort::Stopped),
+            Ok(()) => (attempts.0, slow) = (0, 0),
+            Err(WireError::Cancelled) => return pipeline.abort(Abort::Stopped),
             Err(e) => {
                 link.session = None;
+                // Chaque message fautif compte comme un progrès : un serveur trop lent pour tous
+                // tiendrait sa place des jours.
+                slow += u32::from(e.is_slowness());
+                if slow >= SLOW {
+                    let why = format!("{e}, le reste attend le prochain passage");
+                    return pipeline.abort(Abort::Folder(why));
+                }
                 let progressed = pipeline.take_progress();
-                if let Err(abort) = attempts.failed(shared, progressed, e).await {
+                if let Err(abort) = attempts.failed(shared, progressed, e.into()).await {
                     return pipeline.abort(abort);
                 }
             }
@@ -927,7 +1183,7 @@ async fn commit<S: IngestSink>(shared: &Shared<'_, S>, pipeline: &Pipeline) {
                     uid,
                     announced,
                     received,
-                    "archivé malgré une taille différente de celle annoncée"
+                    "archivé malgré une taille différente ou des octets nuls"
                 );
             }
         }

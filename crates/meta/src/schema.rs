@@ -200,6 +200,7 @@ pub(crate) fn migrate(
             "INSERT INTO meta (key, value) VALUES ('tenant_id', ?1)",
             params![tenant.to_string()],
         )?;
+        crate::wipe::note_clean(&tx)?;
     }
     check_tenant(&tx, tenant)?;
     tx.execute_batch(&format!("PRAGMA user_version = {VERSION}"))?;

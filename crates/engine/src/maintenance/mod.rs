@@ -12,6 +12,9 @@ pub(crate) mod backup;
 pub(crate) mod catalog;
 pub(crate) mod check;
 mod compact;
+mod copies;
+mod damaged;
+mod destination;
 mod loss;
 mod recompress;
 mod repair;
@@ -23,14 +26,17 @@ mod scrub;
 mod seal;
 mod settings;
 pub(crate) mod state;
+mod verdict;
 
 pub use abandon::{AbandonedTenant, TenantLoss};
 pub use backup::{BackupLoss, BackupReport, MissingTenant, SnapshotInfo, list_backups};
-pub use check::TenantCheck;
+pub use check::{TenantCheck, TouchedMessage};
+pub use copies::{BackupCopies, CopyEvent};
+pub use destination::BackupHold;
 pub use loss::{AcceptedLoss, ArchiveLoss, PackLoss};
 pub use restore::{
-    BackupCheck, EarlierCopy, RestoreOptions, RestoreReport, restore_backup, restore_backup_with,
-    verify_backup,
+    BackupCheck, ChosenBackup, EarlierCopy, RestoreOptions, RestoreReport, choose_backup,
+    restore_backup, restore_backup_with, verify_backup,
 };
 pub use restore_tenant::TenantRestoreReport;
 pub(crate) use seal::anchors;
@@ -39,20 +45,24 @@ pub use settings::{
     ScrubSettings,
 };
 pub use state::{MaintenanceTask, TaskOutcome};
+pub use verdict::{NewerBackup, Outcome, Verdict};
 
 use crate::{
     Alert, Engine, EngineError, Result,
     alerts::{AlertKind, Alerts, lock},
     engine::WeakEngine,
+    events,
     redact::for_caller,
     tenant::{Chore, Tenant, TenantHandle, create_dir},
 };
 use arcmail_control::Access;
 use arcmail_core::{PackId, Timestamp};
 use arcmail_store::TenantKey;
+use destination::Store;
 use jiff::tz::TimeZone;
 use serde::Serialize;
-use settings::SettingsFile;
+use serde_json::json;
+use settings::{Identity, SettingsFile};
 use state::{CLOCK_SLACK, MAX_STATE, State, TaskRecord, read_json, write_json};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -173,6 +183,8 @@ pub(crate) struct InstanceMaintenance {
     stopping: AtomicBool,
     backing_up: Mutex<()>,
     running_since: Mutex<Option<Timestamp>>,
+    /// Place libre du dossier de sauvegarde.
+    pub probe: crate::disk::Probe,
 }
 
 impl InstanceMaintenance {
@@ -184,6 +196,7 @@ impl InstanceMaintenance {
             stopping: AtomicBool::new(false),
             backing_up: Mutex::default(),
             running_since: Mutex::default(),
+            probe: Default::default(),
         }
     }
 
@@ -688,6 +701,13 @@ impl Engine {
                 return Some(alert(AlertKind::BackupLate, detail, opened_at));
             }
         };
+        if let Some(destination) = &settings.backup.destination {
+            let found = copies::record(&shared.data_dir, destination);
+            if let Some(hold) = found.held {
+                let detail = format!("{} : {hold}", destination.display());
+                return Some(alert(AlertKind::BackupHeld, detail, opened_at));
+            }
+        }
         let last = self.backup_record().succeeded_at;
         let configured = settings.backup.destination.is_some();
         // Une sauvegarde lancée à la main compte aussi. Une date à venir ne prouve rien.
@@ -755,6 +775,45 @@ impl Engine {
         Ok(Some(record.retry_at().map_or(due, |retry| due.max(retry))))
     }
 
+    pub(crate) fn backup_identity(&self, folder: &Path) -> Result<Identity> {
+        let succeeded = self.backup_record().succeeded_at.is_some();
+        let settings = &self.shared().maintenance.settings;
+        settings.identity(folder, succeeded)
+    }
+
+    /// Sauvegarder désormais dans ce dossier, malgré [`EngineError::BackupHeld`] : il a été vidé, ou une
+    /// autre copie de l'instance s'en sert et l'administrateur la dit arrêtée. Inscrit au journal de
+    /// chaque client. Aucune sauvegarde n'est lancée.
+    pub fn resume_backups(&self, access: &Access, destination: &Path) -> Result<()> {
+        require_instance(access)?;
+        let shared = self.shared();
+        let _alone = shared.maintenance.alone()?;
+        let identity = self.backup_identity(destination)?;
+        let emptied = Store::take_over(destination, &shared.data_dir, &identity)?;
+        let now = (shared.config.clock)().as_second();
+        let settings = &shared.maintenance.settings;
+        settings.note_resumed(destination, emptied.then_some(now))?;
+        copies::hold(&shared.data_dir, destination, None)?;
+        tracing::warn!(destination = %destination.display(), emptied, "sauvegardes reprises dans ce dossier");
+        for id in self.live_tenants()? {
+            let noted = self.open_tenant(id).and_then(|tenant| {
+                let _op = tenant.0.enter()?;
+                let data = json!({ "emptied": emptied });
+                let actor = events::actor(access);
+                let kind = "backup_folder_resumed";
+                let event = events::queued_raw(tenant.0.now(), &actor, kind, None, data)?;
+                tenant.0.meta.push_events(None, &[event])?;
+                tenant.0.wake(Chore::Journal);
+                Ok(())
+            });
+            // Refusé ou en cours de suppression : les autres le disent.
+            if let Err(e) = noted {
+                tracing::warn!(tenant = %id, error = %e, "reprise des sauvegardes non journalisée");
+            }
+        }
+        Ok(())
+    }
+
     /// Lance `backup` et garde le résultat, qu'elle soit planifiée ou demandée.
     fn recorded_backup(&self, destination: &Path, keep_days: u32) -> Result<BackupReport> {
         let shared = self.shared();
@@ -768,9 +827,9 @@ impl Engine {
         let result = contained(|| self.write_backup(destination, keep_days));
         *lock(&shared.maintenance.running_since) = None;
         let (outcome, trouble) = match &result {
-            Ok((report, complete)) => {
+            Ok(report) => {
                 let summary = report.summary();
-                let outcome = if *complete {
+                let outcome = if report.verdict().is_faithful() {
                     TaskOutcome::Done(summary)
                 } else {
                     TaskOutcome::Partial(summary)
@@ -779,10 +838,21 @@ impl Engine {
                 (outcome, report.warnings.join(" ; "))
             }
             // Arrêt simulé ou moteur arrêté : reprise au prochain démarrage.
-            Err(EngineError::Crashed | EngineError::Closed) => return result.map(|(r, _)| r),
+            Err(EngineError::Crashed | EngineError::Closed) => return result,
             Err(e) => (TaskOutcome::Failed(e.to_string()), e.to_string()),
         };
-        if trouble.is_empty() {
+        let held = match &result {
+            Err(EngineError::BackupHeld(hold)) => Some(*hold),
+            _ => None,
+        };
+        // Injoignable n'est pas vide : ce qu'on savait reste.
+        if (held.is_some() || result.is_ok())
+            && let Err(e) = copies::hold(&shared.data_dir, destination, held)
+        {
+            tracing::error!(error = %e, "état du dossier de sauvegarde non retenu");
+        }
+        if trouble.is_empty() || held.is_some() {
+            // Une décision à prendre a sa propre alerte, voir `backup_alert`.
             self.instance_alerts().clear(AlertKind::BackupFailed);
         } else {
             self.instance_alerts()
@@ -790,7 +860,7 @@ impl Engine {
         }
         record.finish(clock(), millis(started), outcome);
         write_json(&shared.maintenance.state_path, &record)?;
-        result.map(|(report, _)| report)
+        result
     }
 
     /// Sauvegarde toute l'instance dans `destination`, un dossier existant hors des données. Le
@@ -826,7 +896,10 @@ pub(crate) async fn backup_loop(engine: WeakEngine, stop: CancellationToken) {
         let pass = tokio::task::spawn_blocking(move || {
             let result = current.backup_if_due();
             if let Err(e) = &result
-                && !matches!(e, EngineError::Closed | EngineError::Crashed)
+                && !matches!(
+                    e,
+                    EngineError::Closed | EngineError::Crashed | EngineError::BackupHeld(_)
+                )
             {
                 current
                     .instance_alerts()

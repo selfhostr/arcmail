@@ -163,7 +163,7 @@ fn wrapped_key_cannot_move_between_tenants() {
     assert!(matches!(c.tenant_key(b), Err(ControlError::Decrypt)));
     // Une clé illisible fait échouer toute la rotation, sans rien changer.
     assert!(matches!(
-        c.rotate_master_key(&op()),
+        c.rotate_master_key(&op(), |_| {}),
         Err(ControlError::Decrypt)
     ));
     drop(c);
@@ -249,7 +249,7 @@ fn rotation_keeps_tenant_keys_and_secrets() {
         .unwrap();
     let old = c.export_master_key(&op()).unwrap();
 
-    c.rotate_master_key(&op()).unwrap();
+    c.rotate_master_key(&op(), |_| {}).unwrap();
 
     assert_eq!(c.tenant_key(t).unwrap().expose(), &key);
     drop(c);
@@ -276,13 +276,13 @@ fn crash_during_rotation_is_recovered() {
         let t = c.create_tenant(&op(), "a").unwrap();
         let key = *c.tenant_key(t).unwrap().expose();
         c.crash_at.store(point, Ordering::SeqCst);
-        c.rotate_master_key(&op()).unwrap_err();
+        c.rotate_master_key(&op(), |_| {}).unwrap_err();
         assert!(env.dir.path().join("master.key.next").exists(), "{point}");
         drop(c);
         let c = env.open();
         assert_eq!(c.tenant_key(t).unwrap().expose(), &key, "{point}");
         assert!(!env.dir.path().join("master.key.next").exists(), "{point}");
-        c.rotate_master_key(&op()).unwrap();
+        c.rotate_master_key(&op(), |_| {}).unwrap();
         assert_eq!(c.tenant_key(t).unwrap().expose(), &key);
     }
 }
@@ -293,7 +293,7 @@ fn running_instance_finishes_an_interrupted_rotation() {
     let server = env.open();
     let cli = env.open();
     cli.crash_at.store(crash::AFTER_COMMIT, Ordering::SeqCst);
-    cli.rotate_master_key(&op()).unwrap_err();
+    cli.rotate_master_key(&op(), |_| {}).unwrap_err();
     let t = server.create_tenant(&op(), "a").unwrap();
     assert!(!env.dir.path().join("master.key.next").exists());
     env.open().tenant_key(t).unwrap();
@@ -304,7 +304,7 @@ fn other_instance_follows_a_rotation() {
     let env = Env::new();
     let server = env.open();
     let cli = env.open();
-    cli.rotate_master_key(&op()).unwrap();
+    cli.rotate_master_key(&op(), |_| {}).unwrap();
     let t = server.create_tenant(&op(), "a").unwrap();
     env.open().tenant_key(t).unwrap();
 }
@@ -317,11 +317,11 @@ fn external_key_rotation() {
     let stale = env.try_open(MasterKeySource::Value(old.clone())).unwrap();
     let t = c.create_tenant(&op(), "a").unwrap();
     assert!(matches!(
-        c.rotate_master_key(&op()),
+        c.rotate_master_key(&op(), |_| {}),
         Err(ControlError::ExternalMasterKey)
     ));
     let new = MasterKey::generate().unwrap();
-    c.rotate_master_key_to(&op(), &new).unwrap();
+    c.rotate_master_key_to(&op(), &new, |_| {}).unwrap();
     c.tenant_key(t).unwrap();
     // Un processus resté sur l'ancienne clé ne doit rien écrire avec.
     assert!(matches!(
@@ -333,6 +333,70 @@ fn external_key_rotation() {
         .unwrap()
         .tenant_key(t)
         .unwrap();
+}
+
+/// Une fois la clé changée, l'effacement des restes peut échouer (disque plein) : la nouvelle est montrée,
+/// rien ne passe pour un échec, et la base s'ouvre.
+#[test]
+fn a_failed_purge_neither_hides_the_new_key_nor_blocks_the_opening() {
+    let env = Env::new();
+    let c = env.open();
+    c.crash_at.store(crash::PURGE, Ordering::SeqCst);
+    let mut shown = None;
+    let left = c
+        .rotate_master_key(&op(), |key| shown = Some(key.clone()))
+        .unwrap();
+    assert_eq!(left.len(), 1, "{left:?}");
+    let shown = shown.unwrap();
+    assert_eq!(shown.expose(), c.export_master_key(&op()).unwrap().expose());
+    assert!(c.purge_if_pending().is_ok());
+    let kept = |c: &Control| crate::keys::meta_get(&c.conn(), "purge_pending").unwrap();
+    assert!(kept(&c).is_some());
+    drop(c);
+    assert!(kept(&env.open()).is_none(), "refait à l'ouverture");
+}
+
+/// Un fichier de clé qui ne se remplace pas : refusé avant de rien changer, marche à suivre comprise.
+#[test]
+fn a_key_file_that_cannot_be_replaced_stops_the_rotation_first() {
+    let env = Env::new();
+    let c = env.open();
+    let old = c.export_master_key(&op()).unwrap();
+    let path = env.dir.path().join("master.key");
+    let elsewhere = env.dir.path().join("ailleurs");
+    std::fs::rename(&path, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+    let refused = c.rotate_master_key(&op(), |_| panic!("rien à montrer"));
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("ARCMAIL_MASTER_KEY_FILE"), "{refused}");
+    // Un dossier à cette place refuse le renommage, comme un point de montage.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let refused = c.rotate_master_key(&op(), |_| panic!("rien à montrer"));
+    assert!(matches!(
+        refused,
+        Err(ControlError::KeyFileNotReplaceable { .. })
+    ));
+    assert_eq!(c.export_master_key(&op()).unwrap().expose(), old.expose());
+    assert!(!env.dir.path().join("master.key.next").exists());
+    assert!(!env.dir.path().join("master.key.essai").exists());
+    env.try_open(MasterKeySource::Value(old)).unwrap();
+}
+
+/// Une version d'avant a pu laisser la nouvelle clé à côté d'un fichier qu'on ne remplace pas.
+#[test]
+fn a_key_left_beside_its_place_still_opens() {
+    let env = Env::new();
+    let c = env.open();
+    c.crash_at.store(crash::AFTER_COMMIT, Ordering::SeqCst);
+    c.rotate_master_key(&op(), |_| {}).unwrap_err();
+    drop(c);
+    let path = env.dir.path().join("master.key");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(path.join("monté")).unwrap();
+    let source = MasterKeySource::ManagedFile(path);
+    env.try_open(source).unwrap();
+    assert!(env.dir.path().join("master.key.next").exists());
 }
 
 fn files_contain(env: &Env, needle: &[u8]) -> bool {
@@ -421,6 +485,6 @@ fn the_migration_copy_leaves_with_a_tenant_or_a_master_key() {
     control.delete_tenant(&op(), tenant, CONFIRMED).unwrap();
     assert!(!copy.exists());
     std::fs::write(&copy, "clés").unwrap();
-    control.rotate_master_key(&op()).unwrap();
+    control.rotate_master_key(&op(), |_| {}).unwrap();
     assert!(!copy.exists());
 }

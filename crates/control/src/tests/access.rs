@@ -166,8 +166,8 @@ fn mutations_check_the_rights() {
         denied(c.update_settings(a, &SettingsPatch::default()).map(drop));
         denied(c.set_secret_setting(a, SecretSetting::TimestampPassword, None));
         denied(c.export_master_key(a).map(drop));
-        denied(c.rotate_master_key(a));
-        denied(c.rotate_master_key_to(a, &new_key));
+        denied(c.rotate_master_key(a, |_| {}).map(drop));
+        denied(c.rotate_master_key_to(a, &new_key, |_| {}).map(drop));
     }
     denied(
         c.create_tenant_user(&auditor, t, new_user("x"), Role::User, &[])

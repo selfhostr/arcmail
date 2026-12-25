@@ -9,13 +9,14 @@ use crate::{
     EngineError, Result,
     alerts::{AlertKind, lock},
     error::Context,
+    index::searchable,
     packs::ReadError,
     tenant::{Chore, Tenant},
 };
-use arcmail_core::{BlobHash, MessageId};
+use arcmail_core::{BlobHash, MessageId, PartInfo};
 use arcmail_extract::Extraction as Extracted;
-use arcmail_meta::{Extraction, ExtractionState, schema_difference};
-use arcmail_search::AttachmentKind;
+use arcmail_meta::{Extraction, ExtractionState, MessageDetail, schema_difference};
+use arcmail_search::{AttachmentKind, MAX_ATTACHMENTS};
 use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
@@ -23,10 +24,11 @@ use chacha20poly1305::{
 use rand::{TryRng, rngs::SysRng};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::{
+    collections::HashMap,
     fs,
     path::Path,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -52,6 +54,24 @@ const NONCE_LEN: usize = 24;
 /// Plus grand texte accepté à la relecture : bien au-delà de la limite d'extraction.
 const MAX_TEXT: usize = 64 << 20;
 const KEY_CONTEXT: &str = "arcmail.engine v1 2026-12-21 textes extraits";
+
+/// Pourquoi une image, un son ou une vidéo n'a pas de texte. Relu par [`Tenant::wants_extraction`].
+const MEDIA: &str = "image, son ou vidéo";
+
+/// Pourquoi une pièce est restée sans texte quand son message en a trop. Relu comme [`MEDIA`].
+const OVERTIME: &str = "temps d'extraction de ce message dépassé";
+/// Petites pièces d'un message gardées en mémoire pour ne pas le relire à chacune.
+const MAX_SMALL: usize = 64 << 20;
+/// Entre deux pas, on ne garde que ce qui pèse peu.
+const MAX_KEPT: usize = 8 << 20;
+
+fn is_media(content_type: &str, name: Option<&str>) -> bool {
+    use AttachmentKind::{Audio, Image, Video};
+    matches!(
+        AttachmentKind::detect(content_type, name),
+        Image | Audio | Video
+    )
+}
 
 /// Travail à faire quand la file concernée est vide. Durable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +110,32 @@ pub(crate) struct TextStore {
     /// Essais comptés pour des pièces qui n'y sont pour rien, pas encore rendus : le disque qui
     /// les a fait échouer peut aussi refuser de les rendre tout de suite.
     owed: Mutex<Vec<BlobHash>>,
+    /// Temps déjà passé sur les pièces de chaque message en attente. Perdu à l'arrêt : une pièce qui
+    /// tue le processus a son propre compte.
+    spent: Mutex<HashMap<MessageId, Duration>>,
+    /// Le dernier message ouvert.
+    opened: Mutex<Option<Arc<Opened>>>,
+}
+
+/// Un message lu une fois pour toutes ses pièces.
+pub(crate) struct Opened {
+    detail: MessageDetail,
+    /// Les pièces qui n'ont pas leur propre contenu dans un pack, par rang : il fallait sinon
+    /// reconstruire et redécouper le message entier pour chacune.
+    small: HashMap<u32, (BlobHash, Vec<u8>)>,
+}
+
+impl Opened {
+    #[cfg(test)]
+    pub(crate) fn pieces(&self) -> usize {
+        self.small.len()
+    }
+
+    fn bytes(&self) -> usize {
+        let parts = &self.detail.info.parts;
+        let small: usize = self.small.values().map(|(_, data)| data.len()).sum();
+        small + parts.len() * size_of::<PartInfo>()
+    }
 }
 
 /// `None` : le fichier n'a pas la structure attendue, il est à refaire.
@@ -168,6 +214,8 @@ impl TextStore {
             fresh: false,
             stepping: Mutex::default(),
             owed: Mutex::default(),
+            spent: Mutex::default(),
+            opened: Mutex::default(),
         };
         store.fresh = !store.has_flag(Flag::Ready)?;
         Ok(store)
@@ -238,7 +286,7 @@ impl TextStore {
     }
 
     #[cfg(test)]
-    fn put(&self, hash: &BlobHash, text: &str) -> Result<()> {
+    pub(crate) fn put(&self, hash: &BlobHash, text: &str) -> Result<()> {
         let body = self.seal(hash, text)?;
         self.put_all([(hash, &body[..])].into_iter())
     }
@@ -250,6 +298,12 @@ impl TextStore {
             .query_row(sql, [hash.0], |r| r.get(0))
             .optional()?;
         Ok(body.and_then(|b| self.decode(hash, &b)))
+    }
+
+    /// Ce texte est-il gardé ? Sans le lire.
+    pub fn has(&self, hash: &BlobHash) -> Result<bool> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM texts WHERE hash = ?1)";
+        Ok(lock(&self.db).query_row(sql, [hash.0], |r| r.get(0))?)
     }
 
     fn decode(&self, hash: &BlobHash, body: &[u8]) -> Option<String> {
@@ -299,20 +353,15 @@ impl TextStore {
             )?
             .execute([hash.0])?;
         }
-        let retrying: bool = tx.query_row(
-            "SELECT COALESCE((SELECT attempts > 0 FROM todo ORDER BY attempts, id LIMIT 1), 0)",
-            [],
-            |r| r.get(0),
-        )?;
-        let (limit, tried) = if retrying { (1, u32::MAX) } else { (limit, 0) };
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let ids = self.choose(&tx, limit)?;
         let jobs = {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE todo SET attempts = attempts + 1 WHERE id IN \
-                 (SELECT id FROM todo WHERE attempts <= ?2 ORDER BY attempts, id LIMIT ?1) \
+            let mut stmt = tx.prepare(&format!(
+                "UPDATE todo SET attempts = attempts + 1 WHERE id IN ({}) \
                  RETURNING hash, message, ordinal, attempts",
-            )?;
-            let rows = stmt.query_map(params![limit, tried], |r| {
+                list(ids)
+            ))?;
+            let rows = stmt.query_map([], |r| {
                 let todo = Todo {
                     hash: BlobHash(r.get(0)?),
                     message: MessageId(r.get(1)?),
@@ -320,11 +369,69 @@ impl TextStore {
                 };
                 Ok((todo, r.get(3)?))
             })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+            let mut jobs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            // Les pièces d'un message à la suite : il n'est ouvert qu'une fois.
+            jobs.sort_unstable_by_key(|(t, _)| (t.message.0, t.ordinal));
+            jobs
         };
         tx.commit()?;
         owed.clear();
         Ok(jobs)
+    }
+
+    /// Chacun son tour : un message qui a déjà pris un pas entier attend que les autres soient passés.
+    /// Les pièces neuves d'abord, puis une par une celles qu'un arrêt a interrompues.
+    fn choose(&self, db: &Connection, limit: i64) -> Result<Vec<i64>> {
+        let ids = |sql: &str| -> Result<Vec<i64>> {
+            let mut stmt = db.prepare(sql)?;
+            let rows = stmt.query_map([limit], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let mut spent = lock(&self.spent);
+        let mut slow: Vec<(Duration, i64)> = spent
+            .iter()
+            .filter(|(_, time)| **time >= STEP_TIME)
+            .map(|(id, time)| (*time, id.0))
+            .collect();
+        let others = list(slow.iter().map(|(_, id)| *id));
+        let found = ids(&format!(
+            "SELECT id FROM todo WHERE attempts = 0 AND message NOT IN ({others}) \
+             ORDER BY id LIMIT ?1"
+        ))?;
+        if !found.is_empty() {
+            return Ok(found);
+        }
+        slow.sort_unstable();
+        for (_, message) in slow {
+            let found = ids(&format!(
+                "SELECT id FROM todo WHERE attempts = 0 AND message = {message} \
+                 ORDER BY id LIMIT ?1"
+            ))?;
+            if !found.is_empty() {
+                return Ok(found);
+            }
+            spent.remove(&MessageId(message));
+        }
+        ids("SELECT id FROM todo WHERE ?1 > 0 ORDER BY attempts, id LIMIT 1")
+    }
+
+    fn spend(&self, message: MessageId, time: Duration) {
+        *lock(&self.spent).entry(message).or_default() += time;
+    }
+
+    fn spent(&self, message: MessageId) -> Duration {
+        lock(&self.spent).get(&message).copied().unwrap_or_default()
+    }
+
+    /// Après un pas. `idle` : il n'y a plus rien à extraire.
+    fn rest(&self, idle: bool) {
+        if idle {
+            lock(&self.spent).clear();
+        }
+        let mut opened = lock(&self.opened);
+        if idle || opened.as_ref().is_some_and(|o| o.bytes() > MAX_KEPT) {
+            *opened = None;
+        }
     }
 
     /// Ces essais ne comptent pas : ils seront rendus avant les prochains.
@@ -394,6 +501,12 @@ impl TextStore {
     }
 }
 
+/// Des identifiants, pour une requête `IN`.
+fn list(ids: impl IntoIterator<Item = i64>) -> String {
+    let ids: Vec<_> = ids.into_iter().map(|id| id.to_string()).collect();
+    ids.join(", ")
+}
+
 /// Ce qu'une pièce a donné, pas encore écrit.
 enum Outcome {
     /// Le message a été purgé : la pièce passe à un autre.
@@ -415,9 +528,21 @@ enum Part {
 }
 
 impl Tenant {
-    pub(crate) fn wants_extraction(&self, hash: &BlobHash) -> Result<bool> {
-        Ok(match self.meta.extraction(*hash)? {
-            None => true,
+    /// Le texte de cette pièce, qui n'est pas en réserve, est-il à extraire ?
+    ///
+    /// Le résultat est rangé par empreinte, mais les mêmes octets arrivent sous plusieurs étiquettes : un
+    /// PDF envoyé comme « image » ne doit pas priver de texte celui qui arrive ensuite sous son vrai nom.
+    /// De même, une pièce abandonnée avec un message trop long est reprise dans le prochain (`fresh`).
+    pub(crate) fn wants_extraction(&self, part: &PartInfo, fresh: bool) -> Result<bool> {
+        let kept = self.meta.extraction(part.hash)?;
+        let not_its_fault = |e: &Extraction| match e.reason.as_deref() {
+            Some(MEDIA) => e.state == ExtractionState::Skipped,
+            Some(OVERTIME) => fresh && e.state == ExtractionState::Failed,
+            _ => false,
+        };
+        Ok(match kept.filter(|e| !not_its_fault(e)) {
+            // Jamais demandé pour une image : elle prendrait la place du document dans la file.
+            None => !is_media(&part.content_type, part.filename.as_deref()),
             // `Done` sans texte : la réserve a été perdue.
             Some(e) => e.extractor_version < EXTRACTOR_VERSION || e.state == ExtractionState::Done,
         })
@@ -430,6 +555,7 @@ impl Tenant {
         let parallel = self.shared.config.extract_parallelism.max(1);
         let jobs = self.texts.begin(STEP_JOBS.max(parallel))?;
         if jobs.is_empty() {
+            self.texts.rest(true);
             if self.texts.has_flag(Flag::CollectTexts)? {
                 self.collect_texts()?;
             }
@@ -437,6 +563,7 @@ impl Tenant {
             return Ok(false);
         }
         let outcomes = self.extract_all(&jobs, parallel);
+        self.texts.rest(false);
         let (done, left) = jobs.split_at(outcomes.len());
         // Une erreur de la machine (disque plein, base occupée) ne condamne aucune pièce : seule
         // celle qui échoue d'elle-même, ou qui tue le processus, voit son essai compté.
@@ -527,7 +654,9 @@ impl Tenant {
                 let Some((todo, attempts)) = jobs.get(at) else {
                     break;
                 };
+                let began = Instant::now();
                 mine.push((at, self.extract_one(todo, *attempts)));
+                self.texts.spend(todo.message, began.elapsed());
             }
             mine
         };
@@ -560,16 +689,16 @@ impl Tenant {
                 Failed,
                 Some("abandon après trois essais interrompus".into()),
             )
+        } else if self.texts.spent(todo.message) >= self.shared.config.message_extract_time {
+            (Failed, Some(OVERTIME.into()))
         } else {
             match self.part_content(todo)? {
                 Part::Gone => return Ok(Outcome::HandOver),
                 Part::Unreadable(reason) => (Failed, Some(reason.into())),
                 Part::Content(name, content_type, content) => {
-                    match AttachmentKind::detect(&content_type, name.as_deref()) {
-                        AttachmentKind::Image | AttachmentKind::Audio | AttachmentKind::Video => {
-                            (Skipped, Some("image, son ou vidéo".into()))
-                        }
-                        _ => {
+                    match is_media(&content_type, name.as_deref()) {
+                        true => (Skipped, Some(MEDIA.into())),
+                        false => {
                             let worker = &self.shared.extractor;
                             match worker.extract(&content, &content_type, name.as_deref()) {
                                 Extracted::Text {
@@ -606,9 +735,10 @@ impl Tenant {
     }
 
     fn part_content(&self, todo: &Todo) -> Result<Part> {
-        let Some(detail) = self.meta.message(todo.message)? else {
+        let Some(opened) = self.open_message(todo.message)? else {
             return Ok(Part::Gone);
         };
+        let detail = &opened.detail;
         let part = detail
             .info
             .parts
@@ -617,7 +747,15 @@ impl Tenant {
         let Some(part) = part else {
             return Ok(Part::Unreadable("pièce introuvable dans le message"));
         };
-        match self.part_bytes(&detail, part) {
+        let small = opened.small.get(&part.ordinal);
+        if let Some((_, data)) = small.filter(|(hash, _)| *hash == part.hash) {
+            return Ok(Part::Content(
+                part.filename.clone(),
+                part.content_type.clone(),
+                data.clone(),
+            ));
+        }
+        match self.part_bytes(detail, part) {
             Ok(content) => Ok(Part::Content(
                 part.filename.clone(),
                 part.content_type.clone(),
@@ -631,6 +769,50 @@ impl Tenant {
             Err(ReadError::Damaged(_)) => Ok(Part::Unreadable("contenu archivé illisible")),
             Err(ReadError::Engine(e)) => Err(e),
         }
+    }
+
+    /// Le message et ses petites pièces, lus une fois tant que ses pièces se suivent. Sous le verrou :
+    /// deux fils qui attendent le même message ne le lisent pas deux fois.
+    pub(crate) fn open_message(&self, id: MessageId) -> Result<Option<Arc<Opened>>> {
+        let mut last = lock(&self.texts.opened);
+        if let Some(opened) = last.as_ref().filter(|o| o.detail.id == id) {
+            return Ok(Some(Arc::clone(opened)));
+        }
+        *last = None;
+        let Some(weight) = self.meta.message_weight(id)? else {
+            return Ok(None);
+        };
+        let _room = self.shared.preparing.take(weight.raw_size);
+        let Some(detail) = self.meta.message(id)? else {
+            return Ok(None);
+        };
+        // Les mêmes pièces que l'index demande.
+        let parts = detail.info.parts.iter().filter(|p| searchable(p));
+        let inside: Vec<u32> = parts
+            .take(MAX_ATTACHMENTS)
+            .filter(|p| !detail.blobs.contains(&p.hash))
+            .map(|p| p.ordinal)
+            .collect();
+        let mut small = HashMap::new();
+        if !inside.is_empty() {
+            match self.restore(&detail) {
+                Ok(raw) => {
+                    let wanted = |n| inside.binary_search(&n).is_ok();
+                    let found = arcmail_mime::extract_parts(&raw, wanted, MAX_SMALL);
+                    small.extend(
+                        found
+                            .into_iter()
+                            .map(|(info, data)| (info.ordinal, (info.hash, data))),
+                    );
+                }
+                // Chaque pièce le dira pour elle-même.
+                Err(EngineError::NotFound | EngineError::Damaged(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let opened = Arc::new(Opened { detail, small });
+        *last = Some(Arc::clone(&opened));
+        Ok(Some(opened))
     }
 
     /// Efface les textes que plus aucun message ne cite. Sous le même verrou que l'extraction :
@@ -710,6 +892,35 @@ mod tests {
         store.finish([&BlobHash([2; 32])]).unwrap();
         assert_eq!(store.begin(9).unwrap(), [(todo(1), 2)]);
         assert_eq!(store.backlog().unwrap(), 1);
+    }
+
+    /// Un message lourd ne passe pas devant les autres, et finit quand même.
+    #[test]
+    fn a_slow_message_waits_for_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TextStore::open(&dir.path().join("t.sqlite"), &[1; 32]).unwrap();
+        let piece = |n: u8, message: i64| Todo {
+            message: MessageId(message),
+            ordinal: u32::from(n),
+            ..todo(n)
+        };
+        let heavy: Vec<_> = (0..50).map(|n| piece(n, 1)).collect();
+        store.add_todos(&heavy).unwrap();
+        let messages = |limit| -> Vec<i64> {
+            let jobs = store.begin(limit).unwrap();
+            store.finish(jobs.iter().map(|(t, _)| &t.hash)).unwrap();
+            jobs.iter().map(|(t, _)| t.message.0).collect()
+        };
+        assert_eq!(messages(2), [1, 1]);
+        store.spend(MessageId(1), STEP_TIME);
+        store.add_todos(&[piece(60, 2), piece(61, 3)]).unwrap();
+        assert_eq!(messages(8), [2, 3]);
+        store.spend(MessageId(4), STEP_TIME * 2);
+        store.add_todos(&[piece(70, 4)]).unwrap();
+        assert_eq!(messages(100).len(), 48);
+        assert_eq!(messages(8), [4]);
+        store.rest(true);
+        assert_eq!(store.spent(MessageId(4)), Duration::ZERO);
     }
 
     #[test]

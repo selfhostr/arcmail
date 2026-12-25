@@ -88,8 +88,8 @@ function TokenRow({ token, onRevoke }: { token: ApiToken; onRevoke: () => void }
     .join(' · ');
   return (
     <Row label={token.name} hint={hint}>
-      <Status tone={revoked ? 'muted' : expired ? 'warn' : 'ok'}>
-        {revoked ? k.revoked : expired ? k.expired : k.active}
+      <Status tone={revoked ? 'muted' : expired || token.suspended ? 'warn' : 'ok'}>
+        {revoked ? k.revoked : expired ? k.expired : token.suspended ? k.suspended : k.active}
       </Status>
       <RowMenu
         label={k.actions(token.name)}
@@ -112,7 +112,8 @@ function NewToken({
   const [name, setName] = useState('');
   const [role, setRole] = useState<Role>('auditor');
   const [accounts, setAccounts] = useState<number[]>([]);
-  const [days, setDays] = useState(0);
+  // Un an : un jeton oublié finit par s'éteindre. « Jamais » reste un choix.
+  const [days, setDays] = useState(365);
   const [code, setCode] = useState('');
   const secondFactor = useQuery(secondFactorQuery).data?.enabled ?? false;
   const create = useMutation({

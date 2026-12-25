@@ -41,6 +41,14 @@ Cookie `HttpOnly`, `SameSite=Strict`, `Secure` derrière TLS : `arcmail_web` sur
 
 `GET /tenants/{t}/messages/{m}/render?theme=dark|light&remote_images=0|1` rend une page complète, déjà nettoyée par le serveur, avec sa propre CSP (aucun script, aucun formulaire, aucune origine extérieure). Elle s'affiche dans un cadre `sandbox` sans `allow-scripts`, comme `BodyFrame` de Plimail. Images distantes bloquées, avec un bouton pour cette vue seulement. Images jointes (`cid:`) servies par Arcmail.
 
+## Firefox
+
+Firefox résout le nom d'un lien survolé ou qui prend le focus, `x-dns-prefetch-control` ou non. Le corps y perd donc ses `href` dès qu'il est posé (`BodyFrame.tsx`) : l'adresse passe dans `data-arcmail-href`, le lien garde son rôle, sa place au clavier, son info-bulle et répond à Entrée. Elle revient le temps d'un clic droit, pour « Copier le lien ». Une règle du mail écrite pour `a:link` ne s'applique plus.
+
+## PDF
+
+Le lecteur de Chromium exécute les scripts d'un PDF à l'affichage, et ne marche pas dans un cadre `sandbox`. `pdfScripts.ts` cherche un script, flux d'objets compris ; s'il en trouve un, ou si un de ces flux ne se lit pas, l'aperçu attend un accord. Les scripts d'un PDF n'ont obtenu aucune requête réseau dans les essais.
+
 ## Safari (WebKit)
 
 Sans `allow-scripts`, WebKit n'appelle aucun écouteur posé par la page dans le cadre du corps (WebKit 218086), et les scripts restent interdits. La page pose donc un bouton transparent sur chaque lien (`LinkSpots.tsx`) : avertissement, adresse au survol et clavier y marchent. Deux limites : une fois le curseur dans le texte du mail, les raccourcis d'Arcmail ne répondent plus avant un clic ailleurs, et les liens d'une image à zones (`area`) sont inertes. La fin d'une impression n'est pas dite : la feuille reste cachée jusqu'à la suivante. Un PDF s'ouvre dans un onglet, pas dans la fenêtre d'aperçu : le blob hérite du `frame-ancestors 'none'` de la page ; `'self'` (`crates/api/src/site.rs`) le rendrait au cadre, à essayer sur un Mac.

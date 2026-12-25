@@ -25,12 +25,12 @@ Versions : Thunderbird **153 ESR** et plus. Essayée pour de vrai sous Linux ave
 { "policies": {
   "ExtensionSettings": { "arcmail@selfhostr.io": {
     "installation_mode": "force_installed",
-    "install_url": "file:///chemin/Arcmail-Thunderbird-0.1.2.xpi" } },
-  "3rdparty": { "Extensions": { "arcmail@selfhostr.io": { "ServerUrl": "http://arcmail:8484" } } }
+    "install_url": "file:///chemin/Arcmail-Thunderbird-0.1.3.xpi" } },
+  "3rdparty": { "Extensions": { "arcmail@selfhostr.io": { "ServerUrl": "https://archives.example.ch" } } }
 } }
 ```
 
-L'adresse imposée (le port de consultation) l'emporte sur le réglage ; mal écrite, elle est signalée. La permission d'accès reste demandée à la personne, d'un clic, au premier usage : Thunderbird n'a pas de stratégie pour l'accorder.
+L'adresse imposée (le port de consultation) l'emporte sur le réglage ; mal écrite, elle est signalée. Sans `http://` ni `https://`, c'est `https://` : le clair s'écrit en toutes lettres, et l'extension le signale. La permission d'accès reste demandée à la personne, d'un clic, au premier usage : Thunderbird n'a pas de stratégie pour l'accorder.
 
 - **Mettre à jour** : installer le `.xpi` de version supérieure par-dessus (ou changer `install_url`). Pas de mise à jour automatique.
 - **Désinstaller** : « Modules complémentaires », « … » > Supprimer. « Vider les résultats » d'abord : sinon le dossier « Arcmail » garde les derniers résultats.

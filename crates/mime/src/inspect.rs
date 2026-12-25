@@ -229,6 +229,11 @@ pub fn inspect(raw: &[u8]) -> MessageInfo {
     let mut parts = Vec::new();
     let body = collect(raw, &mut |found| parts.push(found.info()));
     info.parts = parts;
+    info.body_text = to_text(body);
+    info
+}
+
+fn to_text(body: Body) -> String {
     let mut body_text = if body.plain.trim().is_empty() {
         html_to_text(&body.html)
     } else {
@@ -236,8 +241,19 @@ pub fn inspect(raw: &[u8]) -> MessageInfo {
     };
     body_text.retain(|c| c != '\0');
     text::truncate(&mut body_text, MAX_BODY_TEXT);
-    info.body_text = body_text;
-    info
+    body_text
+}
+
+/// Comme le `body_text` de [`inspect`], sans lire le reste.
+pub(crate) fn body_text(raw: &[u8]) -> String {
+    to_text(collect(raw, &mut |_| {}))
+}
+
+/// Où se trouvent les corps que [`body_text`] lit.
+pub(crate) fn body_ranges(raw: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let entities = scan::scan(raw, 0, MAX_ENTITIES).into_iter();
+    let bodies = entities.filter(|e| is_body(e) && !e.nested);
+    bodies.map(|e| e.body).collect()
 }
 
 /// Contenu décodé d'une pièce, avec le même rang et la même empreinte que [`inspect`].
@@ -249,6 +265,26 @@ pub fn extract_part(raw: &[u8], ordinal: u32) -> Option<(PartInfo, Vec<u8>)> {
         }
     });
     wanted
+}
+
+/// Comme [`extract_part`], pour plusieurs pièces en un seul passage. `wanted` reçoit chaque rang, dans
+/// l'ordre. Une pièce qui ferait dépasser `max_bytes` est laissée.
+pub fn extract_parts(
+    raw: &[u8],
+    wanted: impl Fn(u32) -> bool,
+    max_bytes: usize,
+) -> Vec<(PartInfo, Vec<u8>)> {
+    let mut parts = Vec::new();
+    let mut left = max_bytes;
+    collect(raw, &mut |found| {
+        if wanted(found.ordinal)
+            && let Some(rest) = left.checked_sub(found.content.len())
+        {
+            left = rest;
+            parts.push((found.info(), found.content.into_owned()));
+        }
+    });
+    parts
 }
 
 /// Ce qu'il faut pour afficher ou enregistrer un message, lu en un seul passage.

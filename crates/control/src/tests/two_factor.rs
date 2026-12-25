@@ -499,18 +499,27 @@ fn a_lost_phone_is_handled_by_someone_at_least_as_powerful() {
     forbidden(c.remove_second_factor(&chef_access, chef));
     forbidden(c.remove_second_factor(&chef_access, root));
     forbidden(c.remove_second_factor(&root_access, root));
-    assert!(c.pending_security_events().unwrap().is_empty());
+    // Connexions et rôles à part : `trail.rs`.
+    let removals = || {
+        let mut events = c.pending_security_events().unwrap();
+        events.retain(|e| e.kind == "second_factor_removed");
+        events
+    };
+    assert!(removals().is_empty());
     c.authenticate(&token).unwrap();
 
     c.remove_second_factor(&chef_access, lost).unwrap();
     assert!(c.authenticate(&token).is_err());
     bearer(&c, "distrait");
-    let events = c.pending_security_events().unwrap();
+    let events = removals();
     assert_eq!(events.len(), 1);
-    assert_eq!((events[0].tenant, &events[0].user), (a, &lost.to_string()));
+    assert_eq!(
+        (events[0].tenant, &events[0].data["user"]),
+        (a, &lost.to_string().into())
+    );
     assert_eq!(events[0].actor, chef_access.principal().to_string());
-    c.acknowledge_security_event(&events[0].id).unwrap();
-    assert!(c.pending_security_events().unwrap().is_empty());
+    c.acknowledge_security_events(&events[..1]).unwrap();
+    assert!(removals().is_empty());
     assert!(matches!(
         c.remove_second_factor(&chef_access, lost),
         Err(ControlError::Invalid(_))
@@ -518,7 +527,7 @@ fn a_lost_phone_is_handled_by_someone_at_least_as_powerful() {
     // En dernier recours, sur le serveur : sans rôle, le retrait va au journal de chaque client.
     assert_eq!(c.user_by_login(&op(), " ROOT ").unwrap(), root);
     c.remove_second_factor(&op(), root).unwrap();
-    let events = c.pending_security_events().unwrap();
+    let events = removals();
     assert_eq!(events.len(), 2);
     assert!(events.iter().all(|e| e.actor == "operator"));
 }

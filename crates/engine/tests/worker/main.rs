@@ -5,5 +5,9 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().any(|a| a == "poison") {
         std::process::abort();
     }
+    // Une pièce lente à lire.
+    if std::env::args_os().any(|a| a == "slow") {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     arcmail_extract::run_worker()
 }

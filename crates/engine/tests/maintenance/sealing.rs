@@ -184,6 +184,8 @@ fn a_failing_timestamp_service_is_asked_once_per_pass() {
     w.drain();
     let patch = arcmail_control::SettingsPatch {
         timestamp_url: Some(url),
+        // Sur cette machine : fermée tant que l'instance ne l'ouvre pas.
+        imap_allowed_networks: Some(vec!["127.0.0.0/8".parse().unwrap()]),
         ..Default::default()
     };
     w.engine.control().update_settings(&root(), &patch).unwrap();

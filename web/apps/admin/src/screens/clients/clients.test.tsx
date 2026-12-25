@@ -270,6 +270,22 @@ describe('jetons', () => {
     await waitFor(() => expect(screen.queryByText(value)).toBeNull());
     expect(document.body.textContent).not.toContain(value);
   });
+
+  it('fait expirer le jeton dans un an sans choix contraire', async () => {
+    let sent: Promise<{ expires_at: string | null }> | undefined;
+    server.events.on('request:start', ({ request }) => {
+      if (request.method === 'POST' && request.url.endsWith('/tokens')) sent = request.clone().json();
+    });
+    const user = open(`/clients/${CABINET}`);
+    await table();
+    await user.click(screen.getByRole('button', { name: 'Accès pour d’autres logiciels' }));
+    await user.click(await screen.findByRole('button', { name: 'Nouveau jeton' }));
+    await user.type(screen.getByRole('textbox', { name: 'Nom' }), 'Plimail');
+    await user.click(screen.getByRole('button', { name: 'Créer le jeton' }));
+    await screen.findByText(/^arc_essai_/);
+    const expires = (await sent)?.expires_at ?? '';
+    expect(Math.round((Date.parse(expires) - Date.now()) / 86_400_000)).toBe(365);
+  });
 });
 
 describe('essai de connexion', () => {

@@ -5,14 +5,15 @@ use crate::{
     error::{CliError, FAILURE, OK, PARTIAL, REFUSED, Result},
     output::{self, bytes, clean, field, list, pairs},
     remote::{Global, confirm, done, show},
-    server::{DataDir, absolute, existing},
-    tenant_recovery::print_earlier,
+    secret::first_line,
+    server::{DataDir, absolute, existing, write_private},
+    tenant_recovery::{print_earlier, touched_lines},
     transfer::{Direct, open_direct},
 };
-use arcmail_control::{Access, MasterKeySource};
+use arcmail_control::{Access, Control, MasterKeySource, Secret};
 use arcmail_engine::{
-    BackupCheck, Engine, EngineConfig, MaintenanceTask, RestoreOptions, SnapshotInfo, TaskOutcome,
-    list_backups, restore_backup_with, verify_backup,
+    BackupCheck, Engine, EngineConfig, EngineError, MaintenanceTask, Outcome, RestoreOptions,
+    TaskOutcome, Verdict, choose_backup, list_backups, restore_backup_with, verify_backup,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -123,12 +124,19 @@ pub struct Key {
     /// Fichier de la clé (`master.key` ou clé de secours). Sinon `ARCMAIL_MASTER_KEY[_FILE]`.
     #[arg(long, value_name = "FICHIER", value_parser = absolute)]
     key_file: Option<PathBuf>,
+    /// Lire la clé sur l'entrée standard.
+    #[arg(long, conflicts_with = "key_file")]
+    key_stdin: bool,
 }
 
 impl Key {
     fn source(&self) -> Result<MasterKeySource> {
         if let Some(path) = &self.key_file {
             return Ok(MasterKeySource::SecretFile(path.clone()));
+        }
+        if self.key_stdin {
+            let text = first_line(io::stdin().lock())?;
+            return Ok(MasterKeySource::Value(Secret::new(text)));
         }
         // Sans rien, pas de clé devinée dans un dossier : elle doit être désignée.
         match MasterKeySource::from_env(Path::new("/nonexistent")) {
@@ -153,6 +161,28 @@ pub enum BackupCommand {
         #[arg(long, requires = "data_dir", value_parser = absolute)]
         to: Option<PathBuf>,
     },
+    /// Reprend les sauvegardes dans un dossier qui attend une décision : il a été vidé, ou une autre copie de
+    /// l'instance s'en servait.
+    Resume {
+        /// Travailler sur ce dossier de données (serveur arrêté).
+        #[arg(long, value_name = "DOSSIER", value_parser = absolute)]
+        data_dir: Option<PathBuf>,
+        /// Autre destination que celle des réglages.
+        #[arg(long, requires = "data_dir", value_parser = absolute)]
+        to: Option<PathBuf>,
+        /// Ne pas demander confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Les accès revenus avec une restauration : utilisateurs, et jetons d'API suspendus.
+    Access {
+        /// Les avoir relus : les jetons de `--keep` servent de nouveau, les autres sont révoqués.
+        #[arg(long)]
+        settle: bool,
+        /// Identifiant d'un jeton à garder. Peut être répété.
+        #[arg(long, requires = "settle", value_name = "JETON")]
+        keep: Vec<String>,
+    },
     /// Les sauvegardes d'un dossier.
     List {
         #[arg(value_parser = absolute)]
@@ -174,6 +204,7 @@ pub enum BackupCommand {
         source: PathBuf,
         #[arg(value_parser = absolute)]
         target: PathBuf,
+        /// La plus récente par défaut. En nommer une plus ancienne fait perdre le courrier d'après.
         #[arg(long)]
         snapshot: Option<String>,
         /// Ne pas demander confirmation.
@@ -182,6 +213,14 @@ pub enum BackupCommand {
         /// Pour chaque client absent de la sauvegarde, reprendre sa dernière bonne copie d'avant.
         #[arg(long)]
         earlier_copies: bool,
+        /// Restaurer tout ce qui est sain malgré un dégât de la sauvegarde. Les messages touchés sont
+        /// listés, et le code de sortie est 7.
+        #[arg(long)]
+        accept_damage: bool,
+        /// Déposer aussi la clé maître dans le dossier restauré (`master.key`). Sans cela, elle est à
+        /// fournir à part.
+        #[arg(long)]
+        install_key: bool,
         #[command(flatten)]
         key: Key,
     },
@@ -341,12 +380,30 @@ pub fn backup(global: &Global, command: BackupCommand) -> Result {
             let status = global.client()?.get("/backup")?;
             show(global, &status, |v| {
                 list(&json!([v]), COLUMNS);
+                if let Some(folder) = v["held"]["destination"].as_str() {
+                    println!(
+                        "Sauvegardes arrêtées, dossier à confirmer : {} (`backup resume`)",
+                        clean(folder)
+                    );
+                }
                 for t in v["missing"].as_array().into_iter().flatten() {
                     println!(
                         "Absent de la dernière sauvegarde : {} ({})",
                         field(t, "name"),
                         field(t, "tenant")
                     );
+                }
+                for (key, what) in [
+                    (
+                        "damaged",
+                        "Copies abîmées sur le support, que l'original ne permet pas de refaire",
+                    ),
+                    ("repaired", "Copies abîmées sur le support, puis refaites"),
+                ] {
+                    let count = v["copies"][key].as_u64().unwrap_or(0);
+                    if count > 0 {
+                        println!("{what} : {count}");
+                    }
                 }
             })
         }
@@ -358,6 +415,8 @@ pub fn backup(global: &Global, command: BackupCommand) -> Result {
             global.client()?.post_empty("/backup")?;
             done(global)
         }
+        BackupCommand::Resume { data_dir, to, yes } => resume(global, data_dir, to, yes),
+        BackupCommand::Access { settle, keep } => access(global, settle, &keep),
         BackupCommand::List { source } => {
             let found = list_backups(&Access::local_operator(), &source)?;
             let found = serde_json::to_value(found).map_err(CliError::failure)?;
@@ -385,7 +444,8 @@ pub fn backup(global: &Global, command: BackupCommand) -> Result {
                 &source,
                 snapshot.as_deref(),
                 key.source()?,
-            )?;
+            )
+            .map_err(hint)?;
             print_check(global, &check)
         }
         BackupCommand::Restore {
@@ -394,12 +454,114 @@ pub fn backup(global: &Global, command: BackupCommand) -> Result {
             snapshot,
             yes,
             earlier_copies,
+            accept_damage,
+            install_key,
             key,
         } => {
-            let options = RestoreOptions { earlier_copies };
-            restore(global, &source, &target, snapshot, yes, &key, &options)
+            let options = RestoreOptions {
+                earlier_copies,
+                accept_damage,
+            };
+            let key = key.source()?;
+            let code = restore(
+                global,
+                &source,
+                &target,
+                snapshot,
+                yes,
+                key.clone(),
+                &options,
+            )?;
+            if install_key {
+                let control = Control::open(&target, key)?;
+                let text = control.export_master_key(&Access::local_operator())?;
+                write_private(&target.join("master.key"), text.expose())?;
+            }
+            Ok(code)
         }
     }
+}
+
+fn access(global: &Global, settle: bool, keep: &[String]) -> Result {
+    let client = global.client()?;
+    if settle {
+        let settled = client.post("/restored-access", &json!({ "keep": keep }))?;
+        return show(global, &settled, |v| {
+            pairs(
+                v,
+                &[("Jetons gardés", "kept"), ("Jetons révoqués", "revoked")],
+            );
+        });
+    }
+    let found = client.get("/restored-access")?;
+    show(global, &found, |v| {
+        if v.is_null() {
+            println!("Aucun accès à relire.");
+            return;
+        }
+        println!("Accès du {}", field(v, "backed_up_at"));
+        list(
+            &v["users"],
+            &[
+                ("UTILISATEUR", "login"),
+                ("INSTANCE", "instance_admin"),
+                ("CLIENTS", "tenants"),
+            ],
+        );
+        println!("Jetons suspendus :");
+        list(
+            &v["tokens"],
+            &[
+                ("JETON", "id"),
+                ("NOM", "name"),
+                ("RÔLE", "role"),
+                ("CLIENT", "tenant_name"),
+                ("SERVI", "last_used_at"),
+            ],
+        );
+    })
+}
+
+/// Ce que l'exploitant affirme en reprenant un dossier.
+fn confirm_folder(yes: bool, folder: &str) -> Result<()> {
+    eprintln!(
+        "Les sauvegardes iront désormais dans {}. S'il est vide alors qu'il ne devrait pas l'être, le \
+         support n'est pas monté : le remonter suffit. Si une autre copie de cette instance tourne \
+         encore, l'arrêter d'abord.",
+        clean(folder)
+    );
+    confirm(yes, "reprendre")
+}
+
+fn resume(global: &Global, data: Option<PathBuf>, to: Option<PathBuf>, yes: bool) -> Result {
+    let Some(dir) = data else {
+        let client = global.client()?;
+        let settings = client.get("/maintenance/settings")?;
+        let folder = settings["backup"]["destination"].as_str();
+        let folder = folder.ok_or_else(|| CliError::usage("aucune destination réglée"))?;
+        confirm_folder(yes, folder)?;
+        client.post("/backup/resume", &json!({ "destination": folder }))?;
+        return done(global);
+    };
+    existing(&dir)?;
+    let engine = Engine::open(
+        &dir,
+        MasterKeySource::from_env(&dir),
+        EngineConfig::default(),
+    )?;
+    let access = Access::local_operator();
+    let folder = match to {
+        Some(to) => Some(to),
+        None => engine.maintenance_settings(&access)?.backup.destination,
+    };
+    let result = match folder {
+        Some(folder) => confirm_folder(yes, &folder.display().to_string())
+            .and_then(|()| Ok(engine.resume_backups(&access, &folder)?)),
+        None => Err(CliError::usage("aucune destination : --to")),
+    };
+    stop(engine)?;
+    result?;
+    done(global)
 }
 
 fn backup_here(global: &Global, data: &DataDir, to: Option<PathBuf>) -> Result {
@@ -413,9 +575,17 @@ fn backup_here(global: &Global, data: &DataDir, to: Option<PathBuf>) -> Result {
     };
     let result = destination.map(|d| engine.backup(&access, &d));
     stop(engine)?;
+    if let Some(Err(EngineError::BackupHeld(_))) = &result {
+        eprintln!(
+            "Pour sauvegarder quand même dans ce dossier : `arcmail backup resume --data-dir … --to …`."
+        );
+    }
     let report = result.ok_or_else(|| CliError::usage("aucune destination : --to"))??;
-    let report = serde_json::to_value(report).map_err(CliError::failure)?;
+    let verdict = report.verdict();
+    let mut report = serde_json::to_value(report).map_err(CliError::failure)?;
+    report["verdict"] = serde_json::to_value(&verdict).map_err(CliError::failure)?;
     show(global, &report, |v| {
+        println!("{}", headline("Sauvegarde faite", &verdict));
         pairs(
             v,
             &[
@@ -423,6 +593,8 @@ fn backup_here(global: &Global, data: &DataDir, to: Option<PathBuf>) -> Result {
                 ("Dossier", "path"),
                 ("Packs copiés", "packs_copied"),
                 ("Déjà présents", "packs_reused"),
+                ("Copies relues", "packs_checked"),
+                ("Copies refaites", "packs_repaired"),
                 ("Avertissements", "warnings"),
             ],
         );
@@ -442,36 +614,44 @@ fn backup_here(global: &Global, data: &DataDir, to: Option<PathBuf>) -> Result {
             );
         }
         println!("La clé maître n'est pas dans la sauvegarde : la garder ailleurs.");
-    })
+    })?;
+    Ok(exit(&verdict))
+}
+
+/// Le code de sortie d'un verdict, le même partout.
+pub(crate) fn exit(verdict: &Verdict) -> u8 {
+    match verdict.outcome {
+        Outcome::Faithful => OK,
+        Outcome::Incomplete => PARTIAL,
+        Outcome::Damaged => FAILURE,
+    }
+}
+
+/// Le verdict d'abord, puis ce qui l'explique.
+pub(crate) fn headline(what: &str, verdict: &Verdict) -> String {
+    let mut text = format!("{} : {}", clean(what), verdict.label);
+    for reason in &verdict.reasons {
+        text.push_str(&format!("\n  {}", clean(reason)));
+    }
+    text
 }
 
 fn print_check(global: &Global, check: &BackupCheck) -> Result {
-    let faithful = check.is_faithful();
-    let damaged =
-        !check.problems.is_empty() || check.tenants.iter().any(|t| !t.problems.is_empty());
-    let value = serde_json::to_value(check).map_err(CliError::failure)?;
+    let verdict = check.verdict();
+    let mut value = serde_json::to_value(check).map_err(CliError::failure)?;
+    value["verdict"] = serde_json::to_value(&verdict).map_err(CliError::failure)?;
     show(global, &value, |_| {
-        for line in check_lines(check) {
+        for line in check_lines(check, &verdict) {
             println!("{line}");
         }
     })?;
-    Ok(match (faithful, damaged) {
-        (true, _) => OK,
-        (false, true) => FAILURE,
-        (false, false) => PARTIAL,
-    })
+    Ok(exit(&verdict))
 }
 
-fn check_lines(check: &BackupCheck) -> Vec<String> {
-    let damaged =
-        !check.problems.is_empty() || check.tenants.iter().any(|t| !t.problems.is_empty());
-    let verdict = verdict(check.is_faithful(), damaged);
-    let mut lines = vec![format!("Sauvegarde {} : {verdict}", clean(&check.snapshot))];
-    let missing = check.missing.iter();
-    lines.extend(missing.map(|m| format!("  {}", clean(&m.to_string()))));
+fn check_lines(check: &BackupCheck, verdict: &Verdict) -> Vec<String> {
+    let mut lines = vec![headline(&format!("Sauvegarde {}", check.snapshot), verdict)];
     let warnings = check.warnings.iter();
     lines.extend(warnings.map(|w| format!("  à voir : {}", clean(w))));
-    lines.extend(check.problems.iter().map(|p| format!("  {}", clean(p))));
     for t in &check.tenants {
         lines.push(format!(
             "  client {} : {} messages, {} packs",
@@ -480,28 +660,25 @@ fn check_lines(check: &BackupCheck) -> Vec<String> {
         lines.extend(t.problems.iter().map(|p| format!("    {}", clean(p))));
         let known = t.known_problems.iter();
         lines.extend(known.map(|p| format!("    déjà présent à la sauvegarde : {}", clean(p))));
+        let accepted = t.accepted_problems.iter();
+        lines.extend(accepted.map(|p| format!("    perte acceptée : {}", clean(p))));
+        lines.extend(touched_lines(t));
     }
     lines
 }
 
-fn verdict(faithful: bool, damaged: bool) -> &'static str {
-    match (faithful, damaged) {
-        (true, _) => "fidèle",
-        (false, true) => "NON CONFORME",
-        (false, false) => "INCOMPLÈTE, des clients y manquent",
+/// Quelle autre sauvegarde nommer, quand celle-ci ne peut pas servir.
+fn hint(e: EngineError) -> EngineError {
+    if let EngineError::BackupUnusable {
+        other: Some(other), ..
+    } = &e
+    {
+        eprintln!(
+            "Pour reprendre l'autre, en perdant ce qui est arrivé depuis : `--snapshot {}`.",
+            clean(other)
+        );
     }
-}
-
-/// La plus récente utilisable, ou celle demandée.
-fn pick(found: Vec<SnapshotInfo>, wanted: Option<&str>) -> Result<SnapshotInfo> {
-    found
-        .into_iter()
-        .filter(|s| match wanted {
-            Some(name) => s.name == name,
-            None => s.problem.is_none(),
-        })
-        .max_by_key(|s| s.number)
-        .ok_or_else(|| CliError::failure("aucune sauvegarde utilisable"))
+    e
 }
 
 fn restore(
@@ -510,7 +687,7 @@ fn restore(
     target: &Path,
     snapshot: Option<String>,
     yes: bool,
-    key: &Key,
+    key: MasterKeySource,
     options: &RestoreOptions,
 ) -> Result {
     let access = Access::local_operator();
@@ -527,8 +704,8 @@ fn restore(
             format!("{} n'est pas vide : rien n'est restauré", target.display()),
         ));
     }
-    let key = key.source()?;
-    let chosen = pick(list_backups(&access, source)?, snapshot.as_deref())?;
+    let found = choose_backup(&access, source, snapshot.as_deref()).map_err(hint)?;
+    let chosen = found.info;
     eprintln!(
         "Restaurer la sauvegarde {} ({} client(s), {}) depuis {} vers {}.",
         clean(&chosen.name),
@@ -537,11 +714,30 @@ fn restore(
         source.display(),
         target.display()
     );
-    eprintln!("La clé maître sera à déposer ensuite dans ce dossier ou à fournir à part.");
+    eprintln!(
+        "La clé maître n'est pas dans la sauvegarde : `--install-key` la dépose dans ce dossier, sinon \
+         elle est à fournir à part."
+    );
+    if !found.newer.is_empty() {
+        eprintln!("ATTENTION : ce n'est pas la dernière sauvegarde.");
+        for newer in &found.newer {
+            eprintln!("  {}", clean(&newer.to_string()));
+        }
+    }
     io::stderr().flush()?;
     confirm(yes, "restaurer")?;
     let name = Some(chosen.name.as_str());
-    let report = restore_backup_with(&access, source, name, target, key, options)?;
+    let report = restore_backup_with(&access, source, name, target, key, options);
+    let report = report.map_err(|e| {
+        let e = hint(e);
+        if !options.accept_damage && matches!(e, EngineError::Backup(_) | EngineError::Io { .. }) {
+            eprintln!(
+                "Si la sauvegarde est abîmée : `backup verify` dit quels messages sont touchés, et \
+                 `--accept-damage` restaure tout le reste dans un autre dossier."
+            );
+        }
+        e
+    })?;
     let code = print_check(global, &report.check)?;
     print_earlier(&report)?;
     Ok(code)
@@ -551,31 +747,6 @@ fn restore(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-
-    fn snapshot(name: &str, number: u64, created_at: i64) -> SnapshotInfo {
-        SnapshotInfo {
-            name: name.into(),
-            number: Some(number),
-            created_at: Some(created_at),
-            tenants: 1,
-            missing: Vec::new(),
-            bytes: 0,
-            key_fingerprint: None,
-            problem: None,
-        }
-    }
-
-    #[test]
-    fn a_backup_dated_in_the_future_is_not_the_latest() {
-        let found = || {
-            vec![
-                snapshot("futur", 1, 4_000_000_000),
-                snapshot("suite", 2, 100),
-            ]
-        };
-        assert_eq!(pick(found(), None).unwrap().name, "suite");
-        assert_eq!(pick(found(), Some("futur")).unwrap().name, "futur");
-    }
 
     #[test]
     fn the_warnings_of_a_check_are_shown() {
@@ -587,9 +758,12 @@ mod tests {
             problems: Vec::new(),
             tenants: Vec::new(),
             missing: Vec::new(),
+            accepted_problems: Vec::new(),
+            newer: Vec::new(),
+            earlier: Vec::new(),
             warnings: vec!["date contraire à l'ordre".into()],
         };
-        let lines = check_lines(&check);
+        let lines = check_lines(&check, &check.verdict());
         assert!(
             lines.iter().any(|l| l.contains("date contraire")),
             "{lines:?}"

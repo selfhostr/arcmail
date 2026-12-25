@@ -3,7 +3,7 @@
 // mail ne s'exécute. `allow-same-origin` sert à cette page seule, pour mesurer la hauteur, intercepter les liens
 // et surligner.
 import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from 'react';
-import { isWebKit } from './engine.ts';
+import { isFirefox, isWebKit } from './engine.ts';
 import { markWords } from './findInDoc.ts';
 import { LinkSpots, linkSpots, type Spot } from './LinkSpots.tsx';
 import { analyzeLink, type LinkInfo } from './links.ts';
@@ -30,8 +30,13 @@ function anchorAt(target: EventTarget | null): Anchor | null {
   return ((target as Element | null)?.closest?.('a, area') as Anchor | null | undefined) ?? null;
 }
 
+/** L'adresse d'un lien que le navigateur ne doit pas connaître (Firefox). Aucun mail ne peut porter cet attribut. */
+const KEPT = 'data-arcmail-href';
+
 const hrefOf = (a: Anchor) =>
-  Element.prototype.getAttribute.call(a, 'href') ?? Element.prototype.getAttribute.call(a, 'xlink:href');
+  Element.prototype.getAttribute.call(a, KEPT) ??
+  Element.prototype.getAttribute.call(a, 'href') ??
+  Element.prototype.getAttribute.call(a, 'xlink:href');
 
 /** Lu sur l'adresse et le texte seulement. `null` : un lien qu'on n'ouvre pas. */
 function infoOf(a: Anchor): LinkInfo | null {
@@ -51,6 +56,20 @@ const WARNING_ICON = `data:image/svg+xml,${encodeURIComponent(
 const FRAME_CSS = `html,body{height:auto!important}img{max-width:100%!important;height:auto!important}table{max-width:100%!important}
 a[data-arcmail-link="suspect"]::after{content:""!important;display:inline-block!important;width:.95em;height:.95em;margin-left:.2em;vertical-align:-.12em;background:url("${WARNING_ICON}") no-repeat center/contain!important}`;
 
+/** Avant les règles du mail, et sans poids : un lien sans adresse garde son allure, sauf si le mail en décide. */
+const KEPT_CSS = `:where(a[${KEPT}]){text-decoration:underline;cursor:pointer}`;
+
+/** Retire l'adresse au navigateur : le lien reste un lien, au clavier et pour un lecteur d'écran. */
+function keepHref(a: Anchor) {
+  const href = Element.prototype.getAttribute.call(a, 'href');
+  if (href === null || href.trim().startsWith('#')) return;
+  const set = Element.prototype.setAttribute;
+  set.call(a, KEPT, href);
+  set.call(a, 'role', 'link');
+  set.call(a, 'tabindex', '0');
+  Element.prototype.removeAttribute.call(a, 'href');
+}
+
 const styled = new WeakSet<Document>();
 
 /** Chaque lien dit dans son info-bulle où il mène, et un lien trompeur porte un triangle. */
@@ -58,6 +77,7 @@ export function markLinks(doc: Document) {
   const set = Element.prototype.setAttribute;
   for (const a of Array.from(Document.prototype.querySelectorAll.call(doc, 'a, area')) as Anchor[]) {
     if (hrefOf(a)?.startsWith('#')) continue;
+    if (isFirefox()) keepHref(a);
     const info = infoOf(a);
     Element.prototype.removeAttribute.call(a, 'data-arcmail-link');
     if (!info) {
@@ -75,6 +95,10 @@ export function markLinks(doc: Document) {
   const style = Document.prototype.createElement.call(doc, 'style');
   style.textContent = FRAME_CSS;
   Node.prototype.appendChild.call(root, style);
+  if (!isFirefox()) return;
+  const first = Document.prototype.createElement.call(doc, 'style');
+  first.textContent = KEPT_CSS;
+  Node.prototype.insertBefore.call(root, first, root.firstChild);
 }
 
 /** Les `<meta>` de l'en-tête de la page. `null` : ce n'est pas une page rendue (une erreur du serveur). */
@@ -159,6 +183,14 @@ export function BodyFrame({
     };
     // Les raccourcis marchent aussi quand le clavier est dans le corps.
     const onKey = (e: KeyboardEvent) => {
+      // Sans adresse, un lien ne répond plus de lui-même à Entrée.
+      const a = e.key === 'Enter' ? anchorAt(e.target) : null;
+      const info = a && Element.prototype.hasAttribute.call(a, KEPT) ? infoOf(a) : null;
+      if (info) {
+        e.preventDefault();
+        open(info);
+        return;
+      }
       const { key, code, ctrlKey, metaKey, altKey, shiftKey, repeat } = e;
       const copy = new KeyboardEvent('keydown', {
         ...{ key, code, ctrlKey, metaKey, altKey, shiftKey, repeat },
@@ -168,12 +200,27 @@ export function BodyFrame({
       document.dispatchEvent(copy);
       if (copy.defaultPrevented) e.preventDefault();
     };
+    // Clic droit : l'adresse revient le temps du menu, pour « Copier le lien ».
+    let shown: Anchor | null = null;
+    const onDown = (e: Event) => {
+      const a = (e as MouseEvent).button === 2 ? anchorAt(e.target) : null;
+      const href = a && Element.prototype.getAttribute.call(a, KEPT);
+      if (!a || href === null) return;
+      Element.prototype.setAttribute.call(a, 'href', href);
+      shown = a;
+    };
+    const onLeave = () => {
+      if (shown) Element.prototype.removeAttribute.call(shown, 'href');
+      shown = null;
+    };
     const onSubmit = (e: Event) => e.preventDefault();
     const listeners: [string, EventListener][] = [
       ['click', onClick as EventListener],
       ['auxclick', ((e: MouseEvent) => e.button === 1 && onClick(e)) as EventListener],
       ['keydown', onKey as EventListener],
       ['submit', onSubmit],
+      ['mousedown', onDown],
+      ['mouseout', onLeave],
       ['mouseover', onOver],
       ['focusin', onOver],
       ['mouseout', onOut],

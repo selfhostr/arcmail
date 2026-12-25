@@ -8,6 +8,7 @@ use crate::{
     ingest::Budget,
     locks::DirLock,
     maintenance::InstanceMaintenance,
+    room::Room,
     sync::SyncManager,
     tenant::{Tenant, TenantHandle, create_dir},
 };
@@ -36,6 +37,12 @@ pub(crate) struct Shared {
     pub cache: Arc<BlockCache>,
     pub budget: Budget,
     pub cpu: rayon::ThreadPool,
+    /// Les extraits des recherches.
+    pub searching: rayon::ThreadPool,
+    /// Messages reconstruits pour l'index et l'extraction.
+    pub preparing: Room,
+    /// Messages reconstruits pour les recherches.
+    pub reading: Room,
     pub extractor: ExtractWorker,
     /// Un seul client extrait à la fois : le nombre de sous-processus est borné pour la machine.
     pub extracting: Mutex<()>,
@@ -53,6 +60,17 @@ impl Shared {
 
     pub fn tenant_dir(&self, id: TenantId) -> PathBuf {
         self.tenants_dir().join(id.to_string())
+    }
+
+    /// Faut-il partager les places ? Dans le doute, oui.
+    pub fn has_several_tenants(&self) -> bool {
+        match self.control.list_tenants(&Access::local_operator()) {
+            Ok(all) => all.iter().filter(|t| t.deleted_at.is_none()).count() > 1,
+            Err(e) => {
+                tracing::error!(error = %e, "clients illisibles, places partagées");
+                true
+            }
+        }
     }
 }
 
@@ -114,17 +132,23 @@ impl Engine {
             Some(worker) => worker.clone(),
             None => ExtractWorker::new(Limits::default()).ctx("exécutable d'extraction")?,
         };
-        let cpu = rayon::ThreadPoolBuilder::new()
-            .num_threads(config.cpu_threads.max(1))
-            .thread_name(|i| format!("arcmail-cpu-{i}"))
-            .build()
-            .map_err(|e| EngineError::Internal(e.to_string()))?;
+        let threads = |name: &'static str| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(config.cpu_threads.max(1))
+                .thread_name(move |i| format!("arcmail-{name}-{i}"))
+                .build()
+                .map_err(|e| EngineError::Internal(e.to_string()))
+        };
+        let (cpu, searching) = (threads("cpu")?, threads("extrait")?);
         let shared = Arc::new(Shared {
             control,
             data_dir: data_dir.clone(),
             cache: Arc::new(BlockCache::new(config.block_cache_bytes)),
             budget: Budget::new(config.ingest_bytes),
             cpu,
+            searching,
+            preparing: Room::new(config.rebuild_bytes),
+            reading: Room::new(config.rebuild_bytes / 2),
             extractor,
             extracting: Mutex::default(),
             syncs: SyncManager::default(),
@@ -168,6 +192,7 @@ impl Engine {
         }
         let mut alerts = self.0.alerts.list();
         alerts.extend(self.backup_alert());
+        alerts.extend(self.access_alert());
         alerts.extend(self.disk_alerts());
         Ok(alerts)
     }

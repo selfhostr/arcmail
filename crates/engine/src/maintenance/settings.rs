@@ -8,6 +8,7 @@ use arcmail_core::Timestamp;
 use arcmail_store::{Compression, MAX_BLOCK_SIZE};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -209,6 +210,51 @@ struct Stored {
     /// Depuis quand une sauvegarde automatique est réglée.
     #[serde(default)]
     backup_since: Option<Timestamp>,
+    /// Distingue cette copie de l'instance d'une autre, restaurée de la même sauvegarde.
+    #[serde(default)]
+    writer: Option<Uuid>,
+    /// Cette copie vient d'une restauration, et personne n'a encore dit où elle sauvegarde.
+    #[serde(default)]
+    restored: bool,
+    /// Dossiers où l'instance a déjà sauvegardé. `None` : une version d'avant ne le notait pas.
+    #[serde(default)]
+    folders: Option<BTreeMap<PathBuf, UsedFolder>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct UsedFolder {
+    /// Repris vide sur demande : ce qu'il contenait avant est ailleurs, ou perdu.
+    pub emptied_at: Option<Timestamp>,
+}
+
+/// Qui sauvegarde, et ce qu'on attend du dossier.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Identity {
+    pub instance: Uuid,
+    pub writer: Uuid,
+    pub restored: bool,
+    /// L'instance y a déjà sauvegardé : vide, il manque quelque chose.
+    pub used: bool,
+}
+
+impl Stored {
+    fn new(settings: MaintenanceSettings, backup_since: Option<Timestamp>) -> Self {
+        Self {
+            instance: Uuid::new_v4(),
+            settings,
+            backup_since,
+            writer: Some(Uuid::new_v4()),
+            restored: false,
+            folders: Some(BTreeMap::new()),
+        }
+    }
+}
+
+/// Le chemin tel qu'il a été donné, sans `.` ni barre en trop. Rien n'est lu : c'est peut-être un partage
+/// qui ne répond plus.
+pub(crate) fn plain(path: &Path) -> PathBuf {
+    path.components().collect()
 }
 
 pub(crate) struct SettingsFile {
@@ -256,34 +302,96 @@ impl SettingsFile {
     pub fn store(&self, settings: MaintenanceSettings, now: Timestamp) -> Result<()> {
         settings.validate()?;
         let _one = crate::alerts::lock(&self.writing);
-        let before = self.read()?;
-        let instance = before.as_ref().map_or_else(Uuid::new_v4, |s| s.instance);
-        // Changer un autre réglage, ou de dossier, ne repousse pas l'alerte de retard.
-        let backup_since = settings.backup.destination.as_ref().and_then(|_| {
-            let already = before.filter(|s| s.settings.backup.destination.is_some());
-            already.map_or(Some(now), |s| s.backup_since)
-        });
-        let stored = Stored {
-            instance,
-            settings,
-            backup_since,
+        let Some(mut stored) = self.read()? else {
+            let since = settings.backup.destination.as_ref().map(|_| now);
+            return write_json(&self.path, &Stored::new(settings, since));
         };
+        let before = stored.settings.backup.destination.as_deref().map(plain);
+        let after = settings.backup.destination.as_deref().map(plain);
+        // Changer un autre réglage, ou de dossier, ne repousse pas l'alerte de retard.
+        if before.is_none() || after.is_none() {
+            stored.backup_since = after.as_ref().map(|_| now);
+        }
+        // Une version d'avant n'a rien noté : le dossier qu'on quitte a sans doute servi, le nouveau non.
+        if stored.folders.is_none() && before != after {
+            let left = before.into_iter().map(|dir| (dir, UsedFolder::default()));
+            stored.folders = Some(left.collect());
+        }
+        stored.settings = settings;
         write_json(&self.path, &stored)
     }
 
-    /// Identité de l'instance, créée au premier besoin.
-    pub fn instance(&self) -> Result<Uuid> {
+    /// Change ce qui est retenu, sans toucher aux réglages.
+    fn update<T>(&self, change: impl FnOnce(&mut Stored) -> T) -> Result<T> {
         let _one = crate::alerts::lock(&self.writing);
-        if let Some(stored) = self.read()? {
-            return Ok(stored.instance);
+        let found = self.read()?;
+        let before = found.as_ref().map(serde_json::to_value);
+        let mut stored = found.unwrap_or_else(|| Stored::new(MaintenanceSettings::default(), None));
+        let out = change(&mut stored);
+        let after = serde_json::to_value(&stored);
+        if !matches!((&before, &after), (Some(Ok(a)), Ok(b)) if a == b) {
+            write_json(&self.path, &stored)?;
         }
-        let stored = Stored {
-            instance: Uuid::new_v4(),
-            settings: MaintenanceSettings::default(),
-            backup_since: None,
-        };
-        write_json(&self.path, &stored)?;
-        Ok(stored.instance)
+        Ok(out)
+    }
+
+    /// Identité de l'instance pour ce dossier, créée au premier besoin. `succeeded` : une sauvegarde
+    /// automatique a déjà réussi, seule trace qu'une version d'avant ait laissée.
+    pub fn identity(&self, folder: &Path, succeeded: bool) -> Result<Identity> {
+        let folder = plain(folder);
+        self.update(|stored| {
+            let destination = stored.settings.backup.destination.as_deref();
+            let configured = destination.map(plain).as_ref() == Some(&folder);
+            let used = match &stored.folders {
+                Some(folders) => folders.contains_key(&folder),
+                None => configured && succeeded,
+            };
+            Identity {
+                instance: stored.instance,
+                writer: *stored.writer.get_or_insert_with(Uuid::new_v4),
+                restored: stored.restored,
+                used,
+            }
+        })
+    }
+
+    /// Une sauvegarde commence dans ce dossier, qui est bien le nôtre.
+    pub fn note_folder(&self, folder: &Path) -> Result<()> {
+        let folder = plain(folder);
+        self.update(|stored| {
+            let folders = stored.folders.get_or_insert_default();
+            folders.entry(folder).or_default();
+        })
+    }
+
+    /// L'administrateur a dit de sauvegarder dans ce dossier. `emptied` : il n'y restait rien.
+    pub fn note_resumed(&self, folder: &Path, emptied: Option<Timestamp>) -> Result<()> {
+        let folder = plain(folder);
+        self.update(|stored| {
+            stored.restored = false;
+            let folders = stored.folders.get_or_insert_default();
+            let used = folders.entry(folder).or_default();
+            used.emptied_at = emptied.or(used.emptied_at);
+        })
+    }
+
+    /// Dossiers où l'instance a sauvegardé.
+    pub fn used_folders(&self) -> Result<BTreeMap<PathBuf, UsedFolder>> {
+        Ok(self.read()?.and_then(|s| s.folders).unwrap_or_default())
+    }
+
+    /// Réglages d'une instance qui vient d'être restaurée : l'originale tourne peut-être encore, et
+    /// sauvegarde au même endroit.
+    pub fn mark_restored(&self) -> Result<()> {
+        self.update(|stored| {
+            stored.writer = Some(Uuid::new_v4());
+            stored.restored = true;
+            // La sauvegarde restaurée prouve que ce dossier a servi : vide ici, il n'est pas monté.
+            let folders = stored.folders.get_or_insert_default();
+            if let Some(dir) = &stored.settings.backup.destination {
+                folders.entry(plain(dir)).or_default();
+            }
+        })
     }
 }
 
@@ -296,7 +404,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = SettingsFile::new(dir.path());
         assert_eq!(file.load().unwrap(), MaintenanceSettings::default());
-        let instance = file.instance().unwrap();
+        let copies = Path::new("/mnt/copies");
+        let identity = |succeeded| file.identity(copies, succeeded).unwrap();
+        let first = identity(false);
         let mut wanted = MaintenanceSettings {
             window_hours: 2,
             ..Default::default()
@@ -313,7 +423,8 @@ mod tests {
         assert_eq!(since(), None);
         file.store(wanted.clone(), 40).unwrap();
         assert_eq!(since(), Some(40));
-        assert_eq!(file.instance().unwrap(), instance);
+        let same = identity(false);
+        assert_eq!((same.instance, same.writer), (first.instance, first.writer));
 
         wanted.compaction.min_small_packs = 1;
         assert!(file.store(wanted, 50).is_err());
@@ -325,8 +436,41 @@ mod tests {
             ..Default::default()
         };
         assert!(file.store(relative, 50).is_err());
+        // Un dossier n'est attendu plein qu'une fois employé.
+        assert!(!identity(true).used);
+        file.note_folder(Path::new("/mnt/copies/")).unwrap();
+        assert!(identity(false).used);
+        file.mark_restored().unwrap();
+        let other = identity(false);
+        assert!(other.restored && other.writer != first.writer);
+        file.note_resumed(copies, Some(70)).unwrap();
+        file.note_resumed(copies, None).unwrap();
+        assert!(!identity(false).restored);
+        assert_eq!(file.used_folders().unwrap()[copies].emptied_at, Some(70));
         fs::write(dir.path().join(SettingsFile::NAME), "{").unwrap();
         assert!(file.load().is_err());
         assert!(file.store(MaintenanceSettings::default(), 60).is_err());
+    }
+
+    /// Réglages écrits par la version 0.1.0 : une sauvegarde réussie dit que le dossier réglé a servi.
+    #[test]
+    fn an_older_file_still_tells_which_folder_was_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = SettingsFile::new(dir.path());
+        let mut settings = MaintenanceSettings::default();
+        settings.backup.destination = Some("/mnt/copies".into());
+        let old = serde_json::json!({
+            "instance": Uuid::new_v4(), "settings": settings, "backup_since": 5,
+        });
+        fs::write(&file.path, old.to_string()).unwrap();
+        let used =
+            |folder: &str, succeeded| file.identity(Path::new(folder), succeeded).unwrap().used;
+        assert!(used("/mnt/copies", true) && !used("/mnt/copies", false));
+        assert!(!used("/mnt/autres", true));
+        // Un autre dossier, choisi depuis, est neuf ; celui qu'on quitte reste connu.
+        settings.backup.destination = Some("/mnt/autres".into());
+        file.store(settings, 9).unwrap();
+        assert!(!used("/mnt/autres", true) && used("/mnt/copies", false));
+        assert_eq!(file.load_with_backup_since().unwrap().1, Some(5));
     }
 }

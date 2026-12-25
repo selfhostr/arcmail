@@ -16,6 +16,9 @@ pub enum SpecialUse {
 pub struct FolderInfo {
     pub path: FolderPath,
     pub special_use: Option<SpecialUse>,
+    /// Le dossier est à la personne, pas public ni partagé : voir `ownership`. Faux tant que rien ne
+    /// l'établit ; seul le nettoyage le demande, l'archivage prend tout.
+    pub personal: bool,
     /// Nom exact côté serveur.
     pub(crate) wire_name: String,
 }
@@ -43,36 +46,55 @@ impl FolderFilter {
 
     /// Comme [`FolderFilter::matches`], sans regarder le rôle du dossier.
     pub fn covers(&self, path: &FolderPath) -> bool {
-        let parts = &path.0;
+        let text = path.0.join("/");
+        // Où finit chaque niveau : un motif couvre aussi les sous-dossiers.
+        let mut ends = Vec::with_capacity(path.0.len());
+        for part in &path.0 {
+            let start = ends.last().map_or(0, |end| end + 1);
+            ends.push(start + part.len());
+        }
         let covered = |patterns: &[String]| {
-            patterns.iter().any(|p| {
-                (1..=parts.len()).any(|n| glob(p.as_bytes(), parts[..n].join("/").as_bytes()))
-            })
+            let mut patterns = patterns.iter();
+            patterns.any(|p| reaches(p.as_bytes(), text.as_bytes(), &ends))
         };
         (self.include.is_empty() || covered(&self.include)) && !covered(&self.exclude)
     }
 }
 
-/// Jokers `*` avec retour arrière sur le dernier seulement : temps borné par le produit des tailles.
-fn glob(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
-        if pattern.get(p) == Some(&b'*') {
-            star = Some((p, t));
-            p += 1;
-        } else if pattern.get(p) == Some(&text[t]) {
-            p += 1;
-            t += 1;
-        } else if let Some((sp, st)) = star {
-            p = sp + 1;
-            t = st + 1;
-            star = Some((sp, st + 1));
-        } else {
-            return false;
+/// Vrai si le motif décrit le début du texte jusqu'à l'une des fins données, croissantes. Le texte n'est
+/// parcouru qu'une fois : au pire, le produit des deux tailles, quel que soit le nombre de niveaux.
+fn reaches(pattern: &[u8], text: &[u8], ends: &[usize]) -> bool {
+    if !pattern.contains(&b'*') {
+        return ends.contains(&pattern.len()) && text.starts_with(pattern);
+    }
+    // `live[i]` : les `i` premiers signes du motif décrivent ce qui est déjà lu.
+    let mut live = vec![false; pattern.len() + 1];
+    live[0] = true;
+    // Un joker peut ne rien remplacer.
+    let skip_stars = |live: &mut Vec<bool>| {
+        for (i, c) in pattern.iter().enumerate() {
+            live[i + 1] |= live[i] && *c == b'*';
+        }
+    };
+    skip_stars(&mut live);
+    let mut ends = ends.iter().peekable();
+    for at in 0..=text.len() {
+        if ends.next_if(|end| **end == at).is_some() && live[pattern.len()] {
+            return true;
+        }
+        let Some(read) = text.get(at) else { break };
+        let mut next = vec![false; pattern.len() + 1];
+        for (i, c) in pattern.iter().enumerate() {
+            next[i] |= live[i] && *c == b'*';
+            next[i + 1] |= live[i] && c == read;
+        }
+        skip_stars(&mut next);
+        live = next;
+        if !live.contains(&true) {
+            break;
         }
     }
-    pattern[p..].iter().all(|c| *c == b'*')
+    false
 }
 
 #[cfg(test)]
@@ -83,6 +105,7 @@ mod tests {
         FolderInfo {
             path: FolderPath(path.iter().map(|s| (*s).to_owned()).collect()),
             special_use,
+            personal: false,
             wire_name: String::new(),
         }
     }
@@ -101,5 +124,53 @@ mod tests {
         assert!(!filter.matches(&folder(&["Autre"], None)));
         assert!(!filter.matches(&folder(&["INBOX"], Some(SpecialUse::Trash))));
         assert!(FolderFilter::default().matches(&folder(&["x"], None)));
+    }
+
+    #[test]
+    fn patterns_cover_whole_levels() {
+        let covers = |pattern: &str, path: &str| {
+            let ends: Vec<_> = path.match_indices('/').map(|(at, _)| at).collect();
+            reaches(
+                pattern.as_bytes(),
+                path.as_bytes(),
+                &[ends, vec![path.len()]].concat(),
+            )
+        };
+        for (pattern, path) in [
+            ("INBOX", "INBOX/A/B"),
+            ("*", "x"),
+            ("*", ""),
+            ("Cli*", "Clients"),
+            ("Cli*s", "Clients/A"),
+            ("Clients/*/Vieux", "Clients/A/B/Vieux/C"),
+            ("*vieux*", "A/très vieux courrier"),
+            ("a**b", "ab"),
+            ("*a*a*", "xaxa"),
+        ] {
+            assert!(covers(pattern, path), "{pattern} sur {path}");
+        }
+        for (pattern, path) in [
+            ("INBOX", "INBOXES"),
+            ("INB", "INBOX"),
+            ("Cli*s", "Client"),
+            ("Clients/*/Vieux", "Clients/Vieux"),
+            ("*a*a*", "xa"),
+            ("", "x"),
+            ("a*", "b/a"),
+        ] {
+            assert!(!covers(pattern, path), "{pattern} sur {path}");
+        }
+    }
+
+    /// Le coût ne dépend pas du carré du nombre de niveaux : un nom fait de séparateurs gelait tout.
+    #[test]
+    fn a_very_deep_path_is_judged_at_once() {
+        let filter = FolderFilter {
+            exclude: vec!["*x".into(), "a*b*c*d*e".into()],
+            ..FolderFilter::default()
+        };
+        let started = std::time::Instant::now();
+        assert!(filter.covers(&FolderPath(vec![String::new(); 100_000])));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -156,7 +156,7 @@ fn sealed_packs_are_copied_once() {
         assert_eq!(snapshot.problem, None);
         let name = Some(snapshot.name.as_str());
         let check = verify_backup(&root(), copies.path(), name, source(&key)).unwrap();
-        assert!(check.is_faithful(), "{check:?}");
+        assert!(is_sound(&check), "{check:?}");
     }
 }
 
@@ -223,7 +223,10 @@ fn a_coherent_but_rewritten_manifest_is_refused() {
     manifest["created_at"] = (NOW - DAY).into();
     fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
     let check = verify_backup(&root(), copies.path(), None, source(&key));
-    assert!(matches!(check, Err(EngineError::Backup(_))), "{check:?}");
+    assert!(
+        matches!(check, Err(EngineError::BackupUnusable { .. })),
+        "{check:?}"
+    );
 }
 
 /// Entre la copie de la base et celle des packs, tout ce que la base cite est supprimé, purgé et

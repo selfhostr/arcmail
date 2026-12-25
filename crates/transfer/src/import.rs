@@ -90,7 +90,7 @@ impl Default for ImportOptions {
         Self {
             dry_run: false,
             use_file_mtime: false,
-            batch_max_messages: 100,
+            batch_max_messages: 500,
             batch_max_bytes: 32 << 20,
             max_message_bytes: 256 << 20,
             resume: None,

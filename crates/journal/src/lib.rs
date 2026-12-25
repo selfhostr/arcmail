@@ -7,6 +7,7 @@ mod clock;
 mod error;
 mod event;
 mod files;
+pub mod folder;
 mod format;
 mod read;
 mod replace;
@@ -14,10 +15,12 @@ mod scan;
 mod seal;
 pub mod tsp;
 
-pub use anchor::{Anchor, ExportDirAnchor, Receipt, Rfc3161Anchor, Transport};
+pub use anchor::{Anchor, ExportDirAnchor, RFC3161, Receipt, Rfc3161Anchor, Transport};
 pub use clock::{Clock, Now, TrustedClock};
 pub use error::{Error, Result};
-pub use event::{AccessKind, Actor, Event, KnownEvent, RefusalReason, hashes_digest};
+pub use event::{
+    AccessKind, Actor, AnchorReceipt, Event, KnownEvent, RefusalReason, hashes_digest,
+};
 pub use format::{Entry, MAX_LINE};
 pub use jiff;
 pub use read::{Filter, MAX_PAGE, Page};
@@ -28,11 +31,13 @@ pub use seal::Seal;
 use arcmail_core::{BlobHash, TenantId};
 use error::Context;
 use files::{date_of, month_name};
+use folder::Folder;
 use format::genesis;
 use jiff::{Timestamp, civil::Date};
 use scan::{Boundary, Snapshot};
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions, TryLockError},
     io::Write,
     ops::RangeBounds,
@@ -71,6 +76,9 @@ struct Writer {
     last_seal: Option<(Seal, BlobHash)>,
     /// Date de la dernière entrée.
     last_ts: Option<Timestamp>,
+    /// Ancrages inscrits. Une preuve disparue ne se refait pas : la nouvelle daterait d'aujourd'hui, et
+    /// cacherait la perte de l'ancienne.
+    anchored: HashSet<(Date, String)>,
     poisoned: bool,
 }
 
@@ -122,6 +130,7 @@ impl Journal {
             boundaries: scan.boundaries,
             last_seal,
             last_ts: scan.last_ts,
+            anchored: scan.anchored,
             poisoned: false,
         };
         if let Some((name, len)) = scan.current {
@@ -158,7 +167,7 @@ impl Journal {
     fn recover(
         &self,
         partial: Option<scan::Partial>,
-        quarantined: &std::collections::HashSet<String>,
+        quarantined: &HashSet<String>,
         seals: &[seal::StoredSeal],
         recorded: &std::collections::HashMap<Date, BlobHash>,
     ) -> Result<()> {
@@ -389,6 +398,7 @@ impl Journal {
     pub fn pending_anchors(&self) -> Result<Vec<PendingAnchor>> {
         let anchors = self.dir.join("anchors");
         let seals = files::list(&self.dir.join("seals"))?;
+        let anchored = self.lock()?.anchored.clone();
         let mut pending = Vec::new();
         for day in seals
             .iter()
@@ -396,7 +406,9 @@ impl Journal {
         {
             for a in &self.anchors {
                 let base = format!("{day}.{}", a.name());
-                if anchors.join(format!("{base}.done")).is_file() {
+                if anchored.contains(&(day, a.name().to_owned()))
+                    || anchors.join(format!("{base}.done")).is_file()
+                {
                     continue;
                 }
                 let last_error = files::read_bounded(&anchors.join(format!("{base}.err")), 4096)
@@ -431,10 +443,13 @@ impl Journal {
                     anchor.anchor(&seal, &bytes)
                 });
             match outcome {
-                Ok(receipts) => {
-                    for r in receipts {
-                        let name = format!("{base}.{}", r.extension);
-                        files::write_atomic(&anchors, &name, &r.bytes)?;
+                Ok(made) => {
+                    let mut receipts = Vec::with_capacity(made.len());
+                    for r in made {
+                        let file = format!("{base}.{}", r.extension);
+                        files::write_atomic(&anchors, &file, &r.bytes)?;
+                        let digest = BlobHash::of(&r.bytes);
+                        receipts.push(AnchorReceipt { file, digest });
                     }
                     files::write_atomic(&anchors, &format!("{base}.done"), b"")?;
                     let err = anchors.join(format!("{base}.err"));
@@ -443,9 +458,13 @@ impl Journal {
                     }
                     let event = KnownEvent::Anchored {
                         day: p.day,
-                        anchor: p.anchor,
+                        anchor: p.anchor.clone(),
+                        receipts,
                     };
-                    self.append(Actor::system(), event)?;
+                    let mut w = self.lock()?;
+                    self.write(&mut w, &[(Actor::system(), event.into())])?;
+                    w.anchored.insert((p.day, p.anchor));
+                    drop(w);
                     done += 1;
                 }
                 Err(e) => {
@@ -611,34 +630,45 @@ pub fn list_files(dir: &Path) -> Result<Vec<JournalFile>> {
 /// réécriture complète et cohérente du journal. `export` est le dossier passé à l'ancre. Les sceaux
 /// des journaux remplacés comptent aussi : ils sont toujours là.
 pub fn verify_export(dir: &Path, tenant: TenantId, export: &Path) -> Result<Vec<Anomaly>> {
-    let export = export.join(tenant.to_string());
+    let what = "lecture du dossier exporté";
+    let outside = match Folder::open(export) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        other => other.and_then(|f| f.folder(tenant.to_string())),
+    };
+    let Some(outside) = outside.ctx(what, export)? else {
+        return Ok(Vec::new());
+    };
     let older = replace::seal_dirs(dir)?;
     let mut anomalies = Vec::new();
-    for name in files::list(&export)?
-        .into_iter()
-        .filter(|n| n.ends_with(".json"))
-    {
-        let outside = files::read_bounded(&export.join(&name), seal::MAX_SEAL)
-            .ctx("lecture du sceau exporté", &export)?;
-        let in_older = older.iter().any(|d| {
-            files::read_bounded(&d.join(&name), seal::MAX_SEAL).is_ok_and(|b| b == outside)
-        });
-        let (kind, detail) =
-            match files::read_bounded(&dir.join("seals").join(&name), seal::MAX_SEAL) {
-                _ if in_older => continue,
-                Ok(local) if local == outside => continue,
-                Ok(_) => (
-                    AnomalyKind::SealMismatch,
-                    "sceau différent de la copie externe",
-                ),
-                Err(_) => (AnomalyKind::SealMissing, "sceau exporté absent ici"),
-            };
+    let names = outside.names().ctx(what, outside.path())?;
+    let names = names.into_iter().filter_map(|n| n.into_string().ok());
+    for name in names.filter(|n| n.ends_with(".json")) {
+        let copy = outside
+            .file(&name)
+            .and_then(|f| folder::read_at_most(f, seal::MAX_SEAL));
+        let in_older = |copy: &[u8]| {
+            older.iter().any(|d| {
+                files::read_bounded(&d.join(&name), seal::MAX_SEAL).is_ok_and(|b| b == copy)
+            })
+        };
+        let local = files::read_bounded(&dir.join("seals").join(&name), seal::MAX_SEAL);
+        let (kind, detail) = match (copy, local) {
+            (Ok(copy), Ok(local)) if local == copy => continue,
+            (Ok(copy), _) if in_older(&copy) => continue,
+            // Un lien, un tube ou un fichier trop gros n'est pas un sceau que nous avons exporté.
+            (Err(e), _) => (AnomalyKind::SealMismatch, format!("copie externe : {e}")),
+            (_, Ok(_)) => (
+                AnomalyKind::SealMismatch,
+                "sceau différent de la copie externe".into(),
+            ),
+            (_, Err(_)) => (AnomalyKind::SealMissing, "sceau exporté absent ici".into()),
+        };
         anomalies.push(Anomaly {
             kind,
             file: format!("seals/{name}"),
             line: None,
             seq: None,
-            detail: detail.into(),
+            detail,
         });
     }
     Ok(anomalies)

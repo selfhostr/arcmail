@@ -9,9 +9,12 @@ use crate::tenants::require_live;
 use crate::throttle::{Attempt, source_hash};
 use crate::two_factor::{self, SignIn};
 use crate::users::{needs_rehash, normalize_login, verify_password};
-use crate::{Access, Control, ControlError, Principal, Result, Role, UserId, users};
+use crate::{
+    Access, Control, ControlError, Principal, Result, Role, UserId, restored, trail, users,
+};
 use arcmail_core::{AccountId, TenantId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use uuid::Uuid;
@@ -83,6 +86,15 @@ pub struct ApiTokenInfo {
     pub expires_at: Option<Timestamp>,
     pub revoked_at: Option<Timestamp>,
     pub last_used_at: Option<Timestamp>,
+    /// Revenu d'une sauvegarde, il attend d'être relu : voir [`Control::settle_restored_access`].
+    pub suspended: bool,
+}
+
+/// Ce que sont devenus les jetons revenus d'une sauvegarde.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettledTokens {
+    pub kept: u64,
+    pub revoked: u64,
 }
 
 pub(crate) fn new_credential(prefix: &str) -> Result<(Uuid, Secret, [u8; 32])> {
@@ -110,14 +122,25 @@ pub(crate) fn matches(secret: &str, stored: &[u8]) -> bool {
 }
 
 /// Ouvre la session, après tous les contrôles, et retient l'origine comme connue.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_session(
+    control: &Control,
     tx: &Transaction<'_>,
     user: &str,
+    origin: &str,
     source: &str,
     port: SessionPort,
     lifetime: i64,
     now: Timestamp,
 ) -> Result<Session> {
+    if control.notable_connection(user, source, port, now) {
+        // Une adresse, ou rien : `origin` peut être un nom donné par l'appelant.
+        let ip = origin.parse::<std::net::IpAddr>().ok();
+        let data = json!({ "user": user, "success": true, "ip": ip, "port": port.as_str() });
+        let actor = format!("user:{user}");
+        let tenants = trail::reached(tx, user)?;
+        trail::record(tx, now, &actor, &tenants, "connection", &data)?;
+    }
     let (id, secret, secret_hash) = new_credential(SESSION_PREFIX)?;
     let expires_at = now.saturating_add(lifetime);
     tx.execute(
@@ -203,7 +226,7 @@ struct StoredToken {
     last_used_at: Option<i64>,
 }
 
-/// Un jeton ni révoqué ni expiré. Le secret présenté reste à comparer.
+/// Un jeton ni révoqué, ni expiré, ni suspendu par une restauration. Le secret présenté reste à comparer.
 fn live_token(conn: &Connection, id: TokenId, now: Timestamp) -> Result<StoredToken> {
     let token = conn
         .query_row(
@@ -226,7 +249,8 @@ fn live_token(conn: &Connection, id: TokenId, now: Timestamp) -> Result<StoredTo
         )
         .optional()?
         .ok_or(ControlError::BadCredentials)?;
-    if token.revoked_at.is_some() || token.expires_at.is_some_and(|e| now >= e) {
+    let over = token.revoked_at.is_some() || token.expires_at.is_some_and(|e| now >= e);
+    if over || restored::is_suspended(conn, &id.to_string())? {
         return Err(ControlError::BadCredentials);
     }
     Ok(token)
@@ -280,7 +304,7 @@ impl Control {
         if password.len() > 1024 {
             return Err(ControlError::BadCredentials);
         }
-        let source = source_hash(source);
+        let (origin, source) = (source, source_hash(source));
         let (user, attempt) = self.write_relaxed(|tx| {
             let user: Option<(String, String, bool)> = tx
                 .query_row(
@@ -351,7 +375,7 @@ impl Control {
             if let Some(challenge) = two_factor::gate(tx, &id, kept, port, &policy, now)? {
                 return Ok(SignIn::Challenge(challenge));
             }
-            open_session(tx, &id, &source, port, lifetime, now).map(SignIn::Session)
+            open_session(self, tx, &id, origin, &source, port, lifetime, now).map(SignIn::Session)
         };
         // Un mot de passe re-haché change ce qui est gardé : il attend le disque. Une session ou un
         // état intermédiaire perdus se redemandent ; le code, lui, est consommé ailleurs, par `write`.
@@ -528,7 +552,11 @@ impl Control {
                     params![id.to_string(), account.0],
                 )?;
             }
-            Ok(())
+            let accounts: Vec<i64> = token.accounts.iter().map(|a| a.0).collect();
+            let data = json!({
+                "token": id.to_string(), "name": name, "role": token.role.as_str(), "accounts": accounts,
+            });
+            self.record_token(tx, access, tenant, "token_created", &data)
         })?;
         Ok((id, secret))
     }
@@ -536,16 +564,38 @@ impl Control {
     pub fn revoke_api_token(&self, access: &Access, tenant: TenantId, id: TokenId) -> Result<()> {
         access.require(access.can_manage_tokens(tenant))?;
         self.write(|tx| {
-            let changed = tx.execute(
-                "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?1)
-                 WHERE id = ?2 AND tenant_id = ?3",
-                params![self.now(), id.to_string(), tenant.to_string()],
-            )?;
-            if changed == 0 {
-                return Err(ControlError::NotFound);
+            let (id, tenant_id) = (id.to_string(), tenant.to_string());
+            let (name, live): (String, bool) = tx
+                .query_row(
+                    "SELECT name, revoked_at IS NULL FROM api_tokens WHERE id = ?1 AND tenant_id = ?2",
+                    [&id, &tenant_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or(ControlError::NotFound)?;
+            if !live {
+                return Ok(());
             }
-            Ok(())
+            tx.execute(
+                "UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2",
+                params![self.now(), id],
+            )?;
+            restored::forget(tx, &id)?;
+            let data = json!({ "token": id, "name": name });
+            self.record_token(tx, access, tenant, "token_revoked", &data)
         })
+    }
+
+    fn record_token(
+        &self,
+        tx: &Transaction<'_>,
+        access: &Access,
+        tenant: TenantId,
+        kind: &str,
+        data: &Value,
+    ) -> Result<()> {
+        let actor = access.principal().to_string();
+        trail::record(tx, self.now(), &actor, &[tenant.to_string()], kind, data)
     }
 
     pub fn list_api_tokens(&self, access: &Access, tenant: TenantId) -> Result<Vec<ApiTokenInfo>> {
@@ -561,6 +611,7 @@ impl Control {
             let id: String = r.get(0)?;
             out.push(ApiTokenInfo {
                 accounts: token_accounts(&conn, &id)?,
+                suspended: restored::is_suspended(&conn, &id)?,
                 id: id
                     .parse()
                     .map_err(|_| ControlError::Corrupt("identifiant de jeton"))?,

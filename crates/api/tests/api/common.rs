@@ -136,6 +136,12 @@ impl World {
         let engine = engine_at(&dir, Arc::clone(&ahead));
         let control = engine.control();
         let operator = Access::local_operator();
+        // Les serveurs d'essai sont sur cette machine, fermée sans ce réglage.
+        let here = arcmail_control::SettingsPatch {
+            imap_allowed_networks: Some(vec!["127.0.0.0/8".parse().unwrap()]),
+            ..Default::default()
+        };
+        control.update_settings(&operator, &here).unwrap();
         let tenant = engine.create_tenant(&operator, "Fiduciaire A").unwrap();
         let other = engine.create_tenant(&operator, "Client B").unwrap();
         let new = |login| NewUser {

@@ -67,7 +67,7 @@ impl From<Rules> for CleanupRules {
 #[derive(Serialize, ToSchema)]
 #[schema(as = CleanupFailure)]
 pub(crate) struct Failure {
-    /// `auth`, `connection`, `no_uid_plus`, `refused`, `inconsistent`, `unexpected`,
+    /// `auth`, `address`, `connection`, `no_uid_plus`, `refused`, `inconsistent`, `unexpected`,
     /// `account_changed`, `restored`, `backup`, `clock`, `stopped` ou `internal`.
     #[schema(example = "no_uid_plus")]
     kind: String,

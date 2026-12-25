@@ -50,6 +50,35 @@ fn run(home: &Path, args: &[&str]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// Le serveur détient la clé maître : il ne se vide pas, même lancé sans `ulimits`.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_server_forbids_its_own_memory_dumps() {
+    use rustix::process::{Resource, Rlimit, geteuid, getrlimit, setrlimit};
+    // Comme un conteneur où l'on a oublié la limite.
+    let hard = getrlimit(Resource::Core).maximum;
+    let open = Rlimit {
+        current: hard,
+        maximum: hard,
+    };
+    setrlimit(Resource::Core, open).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let server = start(home.path());
+    let process = format!("/proc/{}", server.child.id());
+    let limits = std::fs::read_to_string(format!("{process}/limits")).unwrap();
+    let core = limits
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))
+        .unwrap();
+    let values: Vec<&str> = core.split_whitespace().skip(4).take(2).collect();
+    assert_eq!(values, ["0", "0"], "{core}");
+    // Non vidable : le noyau ferme sa mémoire aux autres processus du même utilisateur.
+    if !geteuid().is_root() {
+        let denied = std::fs::read(format!("{process}/environ")).unwrap_err();
+        assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+}
+
 fn start(home: &Path) -> Server {
     let init = [
         "init",
@@ -104,6 +133,49 @@ fn healthy(url: &str) -> bool {
     let mut answer = String::new();
     let _ = stream.read_to_string(&mut answer);
     answer.starts_with("HTTP/1.1 200")
+}
+
+/// L'image n'a ni shell ni `cat` : le contrôle de santé et le jeton passent par le programme.
+#[test]
+fn health_and_setup_token_need_no_shell() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let token = ["setup-token", "--data-dir", "vierge"];
+    let missing = run(home, &token);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("aucun jeton"));
+
+    let server = start(home);
+    let port = |url: &str| address(url).port().to_string();
+    let (mail, admin) = (port(&server.consultation), port(&server.admin));
+    let health = |a: &str, b: &str| run(home, &["health", "--port", a, "--admin-port", b]);
+    assert!(health(&mail, &admin).status.success());
+    // Un seul des deux ports muet suffit.
+    assert_eq!(health(&mail, "1").status.code(), Some(1));
+    assert_eq!(health("1", &admin).status.code(), Some(1));
+
+    let serve = [
+        "serve",
+        "--data-dir",
+        "vierge",
+        "--port",
+        "0",
+        "--admin-port",
+        "0",
+    ];
+    let mut child = command(home, &serve)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    output.read_line(&mut line).unwrap();
+    let shown = run(home, &token);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(shown.status.success(), "{shown:?}");
+    let file = std::fs::read_to_string(home.join("vierge/setup-token")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&shown.stdout).trim(), file.trim());
 }
 
 #[test]

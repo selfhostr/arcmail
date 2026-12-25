@@ -226,6 +226,8 @@ fn the_wal_is_written_back_without_holding_writes() {
 #[test]
 fn sqlite_is_built_with_fdatasync() {
     assert!(crate::SQLITE_FLAGS.contains("-DHAVE_FDATASYNC"));
+    // Sans lui, rien ne se relit page par page (`wipe.rs`).
+    assert!(crate::SQLITE_FLAGS.contains("-DSQLITE_ENABLE_DBPAGE_VTAB"));
 }
 
 /// Une base de la version 1 est mise à jour : ses archives restent synchronisées.

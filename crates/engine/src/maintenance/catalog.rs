@@ -2,8 +2,11 @@
 //! dans quel ordre ranger des contenus semblables, et la base d'une sauvegarde sans l'ouvrir en
 //! écriture. Lecture seule, toujours.
 
-use crate::{EngineError, Result, maintenance::loss::ArchiveLoss};
-use arcmail_core::{ArchiveId, BlobHash, BlobLocation, InstanceId, MessageId, PackId};
+use crate::{
+    EngineError, Result,
+    maintenance::{check::TouchedMessage, loss::ArchiveLoss},
+};
+use arcmail_core::{Address, ArchiveId, BlobHash, BlobLocation, InstanceId, MessageId, PackId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,6 +56,10 @@ const LOCATE: &str = concat!(
     "SELECT p.id, b.block_offset, b.entry FROM blobs b JOIN packs p ON p.num = b.pack_num WHERE ",
     blob_is!()
 );
+
+const ABSENT: &str = "SELECT COUNT(*) FROM main.messages m WHERE NOT EXISTS \
+     (SELECT 1 FROM other.messages o WHERE substr(o.raw_hash, 1, 8) = substr(m.raw_hash, 1, 8) \
+      AND o.raw_hash = m.raw_hash)";
 
 /// Contenu cité et sa position.
 pub(crate) type Cited = (BlobHash, BlobLocation);
@@ -129,6 +136,41 @@ impl Catalog {
         }
         let count = u64::try_from(all.len()).unwrap_or(u64::MAX);
         Ok((count, all.into_iter().take(limit).collect()))
+    }
+
+    /// De quoi reconnaître ces messages : une ligne chacun, celle de sa première présence.
+    pub fn describe(&self, messages: &[MessageId]) -> Result<Vec<TouchedMessage>> {
+        let mut stmt = self
+            .0
+            .prepare_cached(
+                "SELECT m.id, a.name, f.path, i.ref_date, m.from_addr, m.subject FROM messages m \
+                 JOIN instances i ON i.message_id = m.id JOIN archives a ON a.id = i.archive_id \
+                 JOIN folders f ON f.id = i.folder_id WHERE m.id = ?1 ORDER BY i.id LIMIT 1",
+            )
+            .map_err(sql)?;
+        let mut out = Vec::with_capacity(messages.len());
+        for message in messages {
+            let found = stmt.query_row([message.0], |r| {
+                let folder: String = r.get(2)?;
+                let folder: Vec<String> = serde_json::from_str(&folder).unwrap_or_default();
+                let from: String = r.get(4)?;
+                let from: Vec<Address> = serde_json::from_str(&from).unwrap_or_default();
+                Ok(TouchedMessage {
+                    message: MessageId(r.get(0)?),
+                    archive: r.get(1)?,
+                    folder: folder.join("/"),
+                    date: r.get(3)?,
+                    from: from
+                        .into_iter()
+                        .map(|a| a.address)
+                        .next()
+                        .unwrap_or_default(),
+                    subject: r.get(5)?,
+                })
+            });
+            out.extend(found.optional().map_err(sql)?);
+        }
+        Ok(out)
     }
 
     /// Pour chaque archive, combien de ses messages ont besoin d'un de ces contenus.
@@ -256,6 +298,17 @@ impl Catalog {
         self.0
             .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
             .map_err(sql)
+    }
+
+    /// Messages que cette base a et que `other` n'a pas ; tous, sans elle.
+    pub fn absent_from(&self, other: Option<&Path>) -> Result<u64> {
+        let Some(other) = other else {
+            return self.message_count();
+        };
+        self.0
+            .execute("ATTACH DATABASE ?1 AS other", [uri(other)])
+            .map_err(sql)?;
+        self.0.query_row(ABSENT, [], |r| r.get(0)).map_err(sql)
     }
 
     pub fn packs(&self) -> Result<Vec<CitedPack>> {

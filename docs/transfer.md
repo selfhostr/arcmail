@@ -39,6 +39,8 @@ Format d'envoi de la ligne de commande et de réimport d'un export. Un ZIP plut�
 
 La cible doit être vide. Écriture dans un fichier temporaire puis renommage sans écrasement. Le disque n'est attendu qu'une fois (`syncfs`), avant le manifeste : un `fsync` par fichier portait 3 817 messages de 10 ko de 13 à 178 s. `arcmail-manifest.tsv`, écrit en dernier, liste chaque fichier (taille, BLAKE3), les noms d'origine des dossiers et les messages que la source n'a pas fournis ; `verify_manifest` recontrôle tout. Sans manifeste, l'export est incomplet. Le manifeste prouve la cohérence, pas l'origine : il n'est pas signé.
 
+Par l'API, l'export va directement dans le ZIP, sans arbre de fichiers : le manifeste en est la dernière entrée et l'annuaire s'écrit après lui ; un export qui échoue ou qu'on arrête ne laisse pas de ZIP. Un mbox d'archive ou de dossier est parcouru dossier après dossier pour s'écrire d'un seul tenant ; celui d'une recherche ou d'une sélection passe par un fichier d'attente par dossier. Deflate au niveau par défaut.
+
 - **EML** : `AAAAMMJJ-HHMMSS_sujet_empreinte.eml` (UTC), date du fichier = date de réception.
 - **MBOX** : mboxrd, un fichier `Nom.mbox` par dossier. La ligne `From ` porte l'expéditeur `ARCMAIL-MBOXRD`, ou `ARCMAIL-MBOXRD-NOEOL` si le message ne finit pas par un saut de ligne : elle ne fait pas partie du message et suffit à le relire à l'identique. **Drapeaux perdus** (les écrire changerait les octets).
 - **Maildir++** : drapeaux dans le nom, 26 mots-clés par dossier au plus. `.` et `/` d'un nom de dossier passent en base64 UTF-7 (lu par notre import ; d'autres serveurs peuvent afficher la forme codée).

@@ -233,6 +233,7 @@ fn walk(
         let page = index.search(&q).unwrap();
         seen.extend(page.hits.iter().map(|h| h.message_id.0));
         let Some(next) = page.next else { break };
+        assert_eq!(page.hits.last().unwrap().cursor(q.sort), next);
         // Le curseur fait l'aller-retour en texte.
         q.cursor = Some(next.to_string().parse().unwrap());
         between(page_number);
@@ -337,4 +338,40 @@ fn missing_names_absent_messages_and_absent_archives() {
     index.delete_messages(&[MessageId(2)]).unwrap();
     index.commit().unwrap();
     assert_eq!(index.missing(&asked).unwrap(), [MessageId(2), MessageId(4)]);
+}
+
+/// Ce que coûtent les pires requêtes acceptées, sur des messages faits pour elles.
+#[test]
+#[ignore = "mesure : cargo test -p arcmail-search --release --test search -- --ignored --nocapture worst"]
+fn worst_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let bodies = [
+        "facture ".repeat(65_000),
+        "facture suisse ".repeat(34_000),
+        "a-1.b/2_c ".repeat(50_000),
+    ];
+    let docs = (0..300).map(|i| doc(i, "x", &bodies[usize::try_from(i % 3).unwrap()]));
+    let index = filled(dir.path(), docs.collect());
+    let many = |f: &dyn Fn(usize) -> String| (0..60).map(f).collect::<String>();
+    for (name, q) in [
+        ("mot", "facture".to_owned()),
+        ("phrase de 8", format!("\"{}\"", "facture ".repeat(8))),
+        ("phrase de 32", format!("\"{}\"", "facture ".repeat(32))),
+        ("phrases", many(&|i| format!("\"facture x{i}\" "))),
+        (
+            "quatre phrases",
+            (24..28)
+                .map(|n| format!("\"{}\" ", "facture ".repeat(n)))
+                .collect(),
+        ),
+        (
+            "prefixes",
+            many(&|i| format!("-{}* ", char::from(b'a' + (i % 26) as u8))),
+        ),
+        ("recolle", "a-1.b/2_c* ".into()),
+    ] {
+        let started = std::time::Instant::now();
+        let total = index.search(&text(&q)).map(|p| p.total);
+        println!("{name:16} {:?} {total:?}", started.elapsed());
+    }
 }

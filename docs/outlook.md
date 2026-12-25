@@ -27,11 +27,11 @@ Les résultats sont rangés dans un fichier de données Outlook, `%LOCALAPPDATA%
 
 - Il faut .NET Framework 4.8 (présent depuis Windows 10 1903) et **Microsoft Edge WebView2 Runtime** (présent sur Windows 11 et avec Microsoft 365 ; sinon le complément le dit : installer l'« Evergreen Standalone Installer » de microsoft.com/edge/webview2).
 - Un poste : ouvrir le MSI, « Installer » (droits d'administrateur), rouvrir Outlook. L'installation dit si .NET 4.8 manque ou si Outlook est ouvert (il n'est jamais fermé à votre place ; pour une mise à jour ou une désinstallation, fermez-le). Sur un Windows 32 bits, c'est Windows lui-même qui refuse le paquet (« pas pris en charge par ce type de processeur »).
-- En silence : `msiexec /i Arcmail-Outlook-0.2.3.msi /qn` (aucune fenêtre ; si Outlook tourne pendant une mise à jour, code 3010 : redémarrer).
+- En silence : `msiexec /i Arcmail-Outlook-0.2.4.msi /qn` (aucune fenêtre ; si Outlook tourne pendant une mise à jour, code 3010 : redémarrer).
 - Stratégie de groupe : copier le MSI sur un partage lisible par les ordinateurs ; « Configuration ordinateur > Stratégies > Paramètres du logiciel > Installation de logiciel », nouveau paquet « Attribué », chemin réseau. Il s'installe au démarrage suivant.
-- Adresse du serveur : par défaut demandée au premier usage. Pour l'imposer, valeur chaîne `ServerUrl` (ex. `http://arcmail:8484`, le port de consultation) sous `HKLM\Software\Policies\Arcmail\Outlook` (ou `HKCU\…`), par « Préférences > Paramètres Windows > Registre ». Elle l'emporte sur le réglage de l'utilisateur ; mal écrite, elle est signalée et rien d'autre ne la remplace.
+- Adresse du serveur : par défaut demandée au premier usage. Pour l'imposer, valeur chaîne `ServerUrl` (ex. `https://archives.example.ch`, le port de consultation ; sans `http://` ni `https://`, c'est `https://`, le clair s'écrit en toutes lettres et le complément le signale) sous `HKLM\Software\Policies\Arcmail\Outlook` (ou `HKCU\…`), par « Préférences > Paramètres Windows > Registre ». Elle l'emporte sur le réglage de l'utilisateur ; mal écrite, elle est signalée et rien d'autre ne la remplace.
 - Empêcher Outlook de désactiver le complément : stratégie Office « Liste des compléments gérés » (modèles d'administration), `Arcmail.Outlook` = `1`.
-- Désinstaller : « Applications installées » (le MSI rouvert dit seulement qu'il est déjà installé), ou `msiexec /x Arcmail-Outlook-0.2.3.msi /qn`, ou retirer le paquet de la stratégie. Restent, par utilisateur : `%LOCALAPPDATA%\Arcmail\Outlook` (session WebView2, journal) et `HKCU\Software\Arcmail\Outlook`.
+- Désinstaller : « Applications installées » (le MSI rouvert dit seulement qu'il est déjà installé), ou `msiexec /x Arcmail-Outlook-0.2.4.msi /qn`, ou retirer le paquet de la stratégie. Restent, par utilisateur : `%LOCALAPPDATA%\Arcmail\Outlook` (session WebView2, journal) et `HKCU\Software\Arcmail\Outlook`.
 - Mise à jour : installer le MSI de version supérieure, l'ancien est remplacé. L'interface, elle, vient du serveur.
 
 ## Si ça ne marche pas
@@ -39,7 +39,7 @@ Les résultats sont rangés dans un fichier de données Outlook, `%LOCALAPPDATA%
 Journal complet de l'installation, dans une invite de commandes « en tant qu'administrateur » :
 
 ```
-msiexec /i "C:\chemin\Arcmail-Outlook-0.2.3.msi" /l*v "%TEMP%\arcmail-msi.log"
+msiexec /i "C:\chemin\Arcmail-Outlook-0.2.4.msi" /l*v "%TEMP%\arcmail-msi.log"
 ```
 
 (`/x` à la place de `/i` pour la désinstallation.) Dans `arcmail-msi.log`, chercher `Return value 3` : la raison est dans les lignes juste au-dessus. Sans cette commande, un journal `MSI*.LOG` est tout de même écrit dans `%TEMP%`.

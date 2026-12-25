@@ -7,6 +7,7 @@ use crate::{
     engine::Shared,
     events,
     ingest::TenantSink,
+    probes::Probe,
     redact::for_caller,
     tenant::{Tenant, TenantHandle},
 };
@@ -31,6 +32,8 @@ pub enum SyncFailureKind {
     /// Identifiants refusés : plus aucun essai tant qu'ils ne changent pas.
     Auth,
     Config,
+    /// Adresse fermée : l'administrateur de l'instance l'ouvre, ou non.
+    Address,
     Dns,
     Connect,
     Tls,
@@ -39,6 +42,10 @@ pub enum SyncFailureKind {
     Cancelled,
     /// Des dossiers n'ont pas été lus jusqu'au bout ; le reste est archivé.
     Partial,
+    /// Tout est archivé, mais le serveur a réutilisé des UID : il semble avoir été remis à une sauvegarde.
+    Rewound,
+    /// Trop de premières connexions ratées chez ce client : reportée.
+    Postponed,
     /// Le processus s'est arrêté en cours de route.
     Interrupted,
     Internal,
@@ -73,6 +80,7 @@ impl From<&ImapError> for SyncFailure {
     fn from(e: &ImapError) -> Self {
         let kind = match e {
             ImapError::Config(_) => SyncFailureKind::Config,
+            ImapError::AddressRefused => SyncFailureKind::Address,
             ImapError::Dns(_) => SyncFailureKind::Dns,
             ImapError::Connect(_) => SyncFailureKind::Connect,
             ImapError::Tls(_) => SyncFailureKind::Tls,
@@ -207,7 +215,12 @@ impl Live {
                 p.reports.entry(path).or_insert(None);
             }
             Progress::Batch { report } | Progress::FolderFinished { report } => {
+                let mismatches = report.size_mismatches;
                 p.reports.insert(report.path.clone(), Some(report));
+                // Le total n'a pas pu augmenter : inutile de reparcourir des milliers de dossiers.
+                if mismatches == 0 {
+                    return None;
+                }
             }
             Progress::Retry { reason, .. } => p.last_retry = Some(reason),
         }
@@ -258,14 +271,25 @@ impl Queue {
         running.chain(waiting).find(|(l, _)| l.is(tenant, archive))
     }
 
-    /// Prochaine demande qui peut partir maintenant.
-    fn pop(&mut self, cap: usize) -> Option<Arc<Live>> {
+    /// Prochaine demande qui peut partir maintenant. `shared` : l'instance a plusieurs clients. L'un
+    /// d'eux laisse alors toujours une place aux autres, et la moitié dès qu'un autre attend : quatre
+    /// grosses premières copies, ou quatre serveurs lents, n'arrêtent que lui.
+    fn pop(&mut self, cap: usize, shared: bool) -> Option<Arc<Live>> {
         if self.stopped || self.running.len() >= cap {
             return None;
         }
         let free = |l: &Arc<Live>| {
-            let same = |r: &Arc<Live>| r.tenant.id == l.tenant.id && r.account == l.account;
-            !self.running.iter().any(same)
+            let own = |other: &Arc<Live>| other.tenant.id == l.tenant.id;
+            let same = |r: &Arc<Live>| own(r) && r.account == l.account;
+            let share = if !shared {
+                cap
+            } else if self.waiting.iter().all(own) {
+                cap.saturating_sub(1).max(1)
+            } else {
+                cap.div_ceil(2)
+            };
+            let taken = self.running.iter().filter(|r| own(r)).count();
+            taken < share && !self.running.iter().any(same)
         };
         let at = self.waiting.iter().position(free)?;
         let next = self.waiting.remove(at)?;
@@ -375,8 +399,9 @@ fn dispatch(shared: &Arc<Shared>, runtime: &Handle) {
             1
         }
     };
+    let several = shared.has_several_tenants();
     loop {
-        let next = lock(&shared.syncs.0).pop(cap);
+        let next = lock(&shared.syncs.0).pop(cap, several);
         let Some(live) = next else { return };
         let (shared, handle) = (Arc::clone(shared), runtime.clone());
         runtime.spawn(async move {
@@ -396,11 +421,32 @@ fn dispatch(shared: &Arc<Shared>, runtime: &Handle) {
     }
 }
 
+/// Aussi le texte de l'alerte.
+pub(crate) const REWOUND: &str = "le serveur mail semble avoir été remis à une sauvegarde";
+
+/// Synchronisations relues pour savoir si un compte a déjà marché : deux jours au rythme ordinaire.
+const REMEMBERED: u32 = 200;
+
 struct Job {
     run: i64,
     config: ImapConfig,
     filter: FolderFilter,
+    /// Première connexion avec ces réglages.
+    probe: Option<Probe>,
 }
+
+/// La dernière synchronisation qui a ouvert tous les dossiers d'une archive. Entre deux, l'état que le
+/// serveur annonce suffit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FullPass {
+    account: AccountId,
+    at: Timestamp,
+    /// Ce serveur coupe quand on lui demande l'état de ses dossiers.
+    always: bool,
+}
+
+/// Rien ne prouve qu'un serveur annonce juste : tout est rouvert une fois par jour, et au démarrage.
+const FULL_EVERY: i64 = 86_400;
 
 async fn execute(live: Arc<Live>) -> SyncOutcome {
     let starting = Arc::clone(&live);
@@ -411,6 +457,12 @@ async fn execute(live: Arc<Live>) -> SyncOutcome {
             let gone = SyncFailure::from(&ImapError::ArchiveGone);
             return SyncOutcome {
                 failure: Some(gone),
+                ..Default::default()
+            };
+        }
+        Ok(Err(e @ EngineError::TooManyTries { .. })) => {
+            return SyncOutcome {
+                failure: Some(SyncFailure::new(SyncFailureKind::Postponed, e)),
                 ..Default::default()
             };
         }
@@ -428,6 +480,7 @@ async fn execute(live: Arc<Live>) -> SyncOutcome {
             };
         }
     };
+    let (probe, quick) = (job.probe, job.config.trust_status);
     let worker = Arc::clone(&live);
     let (config, filter) = (job.config, job.filter.clone());
     let report = tokio::spawn(async move {
@@ -435,6 +488,7 @@ async fn execute(live: Arc<Live>) -> SyncOutcome {
             tenant: Arc::clone(&worker.tenant),
             actor: worker.actor.clone(),
             tally: None,
+            resumed: Arc::default(),
         };
         let note = |p| {
             if let Some(total) = worker.note(p) {
@@ -453,6 +507,14 @@ async fn execute(live: Arc<Live>) -> SyncOutcome {
         .await
     })
     .await;
+    if let (Some(probe), Ok(report)) = (probe, &report)
+        && report.connections > 0
+    {
+        probe.succeeded();
+    }
+    if let Ok(report) = &report {
+        live.tenant.note_full_pass(&live, quick, report);
+    }
     let outcome = match report {
         Ok(report) => summarize(report),
         Err(e) => SyncOutcome {
@@ -482,11 +544,20 @@ fn summarize(report: SyncReport) -> SyncOutcome {
         Some(SyncFailure::from(e))
     } else {
         let undone: Vec<_> = report.folders.iter().filter(|f| !f.done).collect();
-        undone.first().map(|first| {
+        let partial = undone.first().map(|first| {
             let reason = first.error.as_deref().unwrap_or("arrêt avant la fin");
             let text = format!("{} dossier(s) incomplet(s) : {reason}", undone.len());
             SyncFailure::new(SyncFailureKind::Partial, text)
-        })
+        });
+        // Un dossier incomplet se redira au passage suivant, pas ceci.
+        match report.folders.iter().filter(|f| f.rewound).count() {
+            0 => partial,
+            n => {
+                let more = partial.map_or(String::new(), |p| format!(" ; {}", p.message));
+                let text = format!("{REWOUND} : {n} dossier(s) relu(s) en entier{more}");
+                Some(SyncFailure::new(SyncFailureKind::Rewound, text))
+            }
+        }
     };
     SyncOutcome {
         counters,
@@ -517,6 +588,8 @@ impl Tenant {
         if lock(&self.refused).contains_key(&archive.account) {
             return Err(EngineError::SyncBlocked);
         }
+        self.recall_proof(archive.account)?;
+        self.probes.check(archive.account)?;
         let live = Live {
             tenant: Arc::clone(self),
             archive: archive.id,
@@ -541,9 +614,26 @@ impl Tenant {
         }
         let account = self.meta.account(archive.account)?;
         let run = self.meta.start_sync_run(archive.id, self.now())?;
+        let probe = match self.probes.begin(archive.account) {
+            Ok(probe) => probe,
+            Err(e) => {
+                // Dit dans le bilan, et repris à l'heure de la prochaine.
+                let none = SyncCounters::default();
+                let why = SyncFailure::new(SyncFailureKind::Postponed, &e).encode();
+                self.meta
+                    .finish_sync_run(run, none, Some(&why), self.now())?;
+                return Err(e);
+            }
+        };
+        let mut config = self.imap_config(&account.settings)?;
+        let since = |full: &FullPass| self.now().saturating_sub(full.at).saturating_abs();
+        config.trust_status = lock(&self.full_passes)
+            .get(&archive.id)
+            .is_some_and(|full| !full.always && since(full) < FULL_EVERY);
         Ok(Job {
             run,
-            config: self.imap_config(&account.settings)?,
+            probe,
+            config,
             filter: FolderFilter {
                 include: archive.settings.include_folders,
                 exclude: archive.settings.exclude_folders,
@@ -589,7 +679,10 @@ impl Tenant {
         self.meta
             .finish_sync_run(run, outcome.counters, error.as_deref(), now)?;
         // Un dossier n'est déclaré disparu que si la liste du serveur est entière.
-        if outcome.failure.is_some() || !filter.include.is_empty() || !filter.exclude.is_empty() {
+        let whole = outcome.folders.iter().all(|f| f.done);
+        let failed = outcome.failure.as_ref();
+        let failed = failed.is_some_and(|f| f.kind != SyncFailureKind::Rewound || !whole);
+        if failed || !filter.include.is_empty() || !filter.exclude.is_empty() {
             return Ok(());
         }
         let mut present: Vec<FolderPath> = outcome.folders.iter().map(|f| f.path.clone()).collect();
@@ -657,8 +750,50 @@ impl Tenant {
         })
     }
 
+    fn note_full_pass(&self, live: &Live, quick: bool, report: &SyncReport) {
+        let mut all = lock(&self.full_passes);
+        if report.status_unusable {
+            if let Some(full) = all.get_mut(&live.archive) {
+                full.always = true;
+            }
+        } else if !quick && report.is_complete() {
+            let always = all.get(&live.archive).is_some_and(|full| full.always);
+            let full = FullPass {
+                account: live.account,
+                at: self.now(),
+                always,
+            };
+            all.insert(live.archive, full);
+        }
+    }
+
+    /// Après un redémarrage, une synchronisation passée dit qu'un compte marche : une panne de son serveur
+    /// ne doit pas le faire passer pour un essai.
+    pub(crate) fn recall_proof(&self, account: AccountId) -> Result<()> {
+        if self.probes.is_proven(account) {
+            return Ok(());
+        }
+        let since = self.meta.account(account)?.updated_at;
+        for archive in self.meta.archives(Some(account))? {
+            let connected = |run: &SyncRun| {
+                let failure = run.error.as_deref().map(SyncFailure::decode);
+                use SyncFailureKind::{Partial, Rewound};
+                let fine = failure.is_none_or(|f| matches!(f.kind, Partial | Rewound));
+                run.started_at > since && run.finished_at.is_some() && fine
+            };
+            let runs = self.meta.sync_runs(archive.id, None, REMEMBERED)?;
+            if runs.iter().any(connected) {
+                self.probes.prove(account);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Les réglages de connexion ont changé : l'ancienne session s'arrête, l'essai est permis.
     pub(crate) fn account_changed(&self, account: AccountId) {
+        self.probes.forget(account);
+        lock(&self.full_passes).retain(|_, full| full.account != account);
         self.shared.syncs.cancel_account(self.id, account);
         lock(&self.refused).remove(&account);
     }
@@ -708,7 +843,8 @@ impl TenantHandle {
         Ok(runs.into_iter().map(view).collect())
     }
 
-    /// Essaie les réglages enregistrés d'un compte, sans rien archiver.
+    /// Essaie les réglages enregistrés d'un compte, sans rien archiver. Un essai réussi lève le blocage
+    /// d'un compte refusé : le serveur avait pu le verrouiller un moment.
     pub async fn test_account(
         &self,
         access: &Access,
@@ -721,10 +857,15 @@ impl TenantHandle {
                 return Err(EngineError::Forbidden);
             }
             let account = handle.0.meta.account(account)?;
-            handle.0.imap_config(&account.settings)
+            let config = handle.0.imap_config(&account.settings)?;
+            handle.0.probes.count()?;
+            Ok(config)
         })
         .await
         .map_err(|e| EngineError::Internal(e.to_string()))??;
-        Ok(arcmail_imap::test_connection(&config).await?)
+        let info = arcmail_imap::test_connection(&config).await?;
+        lock(&self.0.refused).remove(&account);
+        self.0.probes.prove(account);
+        Ok(info)
     }
 }

@@ -1,7 +1,7 @@
 //! Fabrique de messages de test.
 #![allow(dead_code)]
 
-use arcmail_mime::{Split, extract_part, inspect, join, split};
+use arcmail_mime::{Split, announced, body_from_recipe, extract_part, inspect, join, split};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
@@ -77,8 +77,23 @@ pub fn roundtrip(raw: &[u8]) -> Split {
 /// Tout ce qui doit tenir pour n'importe quelle entrée.
 #[track_caller]
 pub fn check_all(raw: &[u8]) {
-    roundtrip(raw);
+    let split = roundtrip(raw);
     let info = inspect(raw);
+    let body = body_from_recipe(&split.recipe, |h| {
+        split
+            .parts
+            .iter()
+            .find(|(x, _)| x == h)
+            .map(|(_, d)| d.clone())
+            .ok_or("absente")
+    });
+    assert_eq!(
+        body.expect("corps"),
+        info.body_text,
+        "corps depuis la recette"
+    );
+    let expected = (raw.len() as u64, arcmail_core::BlobHash::of(raw));
+    assert_eq!(announced(&split.recipe), Some(expected));
     for (i, p) in info.parts.iter().enumerate() {
         assert_eq!(p.ordinal as usize, i);
         assert!(!p.content_type.contains('\0'));

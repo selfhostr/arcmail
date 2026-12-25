@@ -37,6 +37,7 @@ import {
   listed,
   MAX_DAYS,
   reasons,
+  sharedFolders,
   total,
   useCleanup,
 } from './data.ts';
@@ -220,6 +221,7 @@ function Preview({
     );
   }
   const waiting = total(preview.waiting);
+  const shared = sharedFolders(preview);
   return (
     <>
       <Row
@@ -257,6 +259,9 @@ function Preview({
           <Row label={t.later} info={t.laterInfo}>
             <Figures count={waiting} />
           </Row>
+        )}
+        {shared.length > 0 && (
+          <Row label={t.shared} info={t.sharedInfo} hint={shared.map(folderName).join(', ')} />
         )}
         <Kept counts={keptByPreview(preview)} />
       </div>

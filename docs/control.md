@@ -5,7 +5,7 @@
 ## Schéma
 | Table | Contenu |
 |---|---|
-| `meta` | empreinte de la clé maître, clé d'instance emballée, jeton de démarrage, purge en attente |
+| `meta` | empreinte de la clé maître, clé d'instance emballée, jeton de démarrage, purge en attente, accès revenus d'une restauration |
 | `tenants` | nom, dates, auteur de la suppression, clé emballée (NULL une fois supprimé) |
 | `users`, `memberships`, `account_grants` | Argon2id, admin d'instance, rôle par client, comptes lisibles |
 | `sessions`, `api_tokens`, `token_accounts` | empreinte BLAKE3 du secret, expiration, révocation ; port d'ouverture d'une session (une session `web` est refusée en administration) |
@@ -13,7 +13,7 @@
 | `settings`, `secret_settings` | réglages en JSON ; réglages chiffrés |
 | `second_factors`, `recovery_codes` | secret TOTP chiffré, dernier pas accepté ; empreintes des codes de secours |
 | `challenges` | état entre le mot de passe et le code |
-| `security_events` | retraits à inscrire au journal de chaque client |
+| `security_events` | ce qui est à inscrire au journal de chaque client : droits, mots de passe remplacés, doubles authentifications retirées, jetons, connexions réussies (une ligne par quart d'heure pour le même compte, la même origine et le même port, 50 origines au plus) |
 
 ## Ce qui attend le disque
 Tout, sauf trois écritures (`write_relaxed`, `synchronous=NORMAL`) : les compteurs d'essais, la session neuve et la date de dernière utilisation d'un jeton. Sur un disque chargé par une ingestion, une connexion attendait sinon deux synchronisations, et tenait pendant ce temps le verrou dont `authenticate` a besoin. Une coupure de courant peut perdre ce qui a été écrit ainsi depuis la dernière écriture synchronisée ou le dernier report du WAL : des essais manqués ne sont plus comptés, une session ouverte est à rouvrir, une date d'utilisation recule. La base reste cohérente. Mesuré pendant une ingestion (banc `load::disk` d'arcmail-meta, un passage de chaque, médiane / p99 / maximum) : connexion à 61 / 706 / 1943 ms avant, 35 / 54 / 77 ms après.
@@ -41,15 +41,29 @@ Source : `ARCMAIL_MASTER_KEY`, sinon `ARCMAIL_MASTER_KEY_FILE`, sinon `<data_dir
 
 **Sauvegarde.** Exporter la forme de secours (`ARCKEY1-XXXX-…`, somme de contrôle), la ranger hors du serveur. Elle a le même format que le fichier : la recopier dans `master.key` suffit. Perdre la clé = perdre toutes les archives. `master.key` dans `data/` part avec les copies du dossier : contre le vol d'un disque ou d'une sauvegarde, la fournir par secret séparé. Sauvegarder `control.sqlite` par l'API de sauvegarde de SQLite ou serveur arrêté, avec ses fichiers WAL.
 
-**Rotation** (clé gérée) : sous verrou, écriture de `master.key.next`, réemballage en une transaction, renommage. Après un crash, l'ouverture garde l'ancienne clé ou termine le renommage selon l'empreinte en base. Clé externe : `rotate_master_key_to` après avoir enregistré la nouvelle. Refaire la copie de secours. La rotation ne change pas les clés des clients.
+**Rotation** : `arcmail key rotate`, serveur arrêté (il tiendrait l'ancienne clé en mémoire). La nouvelle clé de secours est montrée à la fin, le changement va au journal de chaque client (`master_key_rotated`, empreintes de contrôle seulement). Quand la clé est fournie par un secret séparé, `--new-key-file <fichier>` y écrit la nouvelle avant de l'employer ; la mettre à la place de l'ancienne avant de redémarrer. Garder l'ancienne tant que des sauvegardes d'avant existent, puis la détruire. À faire si la clé a pu être vue, ou quand quelqu'un qui la détenait s'en va.
+
+Avant de rien changer : trois fois la taille de la base doit être libre, et `master.key` est remplacé par lui-même. S'il ne se laisse pas remplacer (fichier monté seul dans le conteneur, lien), la rotation est refusée : fournir ce fichier sous un autre chemin par `ARCMAIL_MASTER_KEY_FILE`.
+
+Clé gérée : sous verrou, écriture de `master.key.next`, réemballage en une transaction, affichage de la nouvelle clé, renommage, purge des restes. Après un crash, l'ouverture garde l'ancienne clé ou termine le renommage selon l'empreinte en base ; si le renommage est impossible, elle emploie `master.key.next` et le dit. Une purge qui échoue (disque plein) est un avertissement, refaite à l'ouverture suivante, et n'empêche jamais d'ouvrir. Clé externe : `rotate_master_key_to` après avoir enregistré la nouvelle. Refaire la copie de secours. La rotation ne change pas les clés des clients.
 
 **Suppression d'un client** : clé écrasée, `VACUUM`, WAL tronqué. Si un lecteur bloque, c'est signalé et retenté à l'ouverture. Les sauvegardes antérieures gardent la clé : les données y restent lisibles avec la clé maître jusqu'à leur expiration. Les blocs libérés par le disque (SSD, instantanés) ne sont pas effacés.
+
+## Après une restauration
+`suspend_restored_access` prépare la copie avant qu'elle prenne sa place : sessions, états intermédiaires et activations en attente effacés, chaque jeton encore valable suspendu (`meta`, `suspended_token:<id>`), et une ligne `restored_access` tant que personne n'a relu. `settle_restored_access` garde les jetons nommés et révoque les autres. Dans `meta` et non dans une colonne : aucune migration, et la base d'une version d'avant se prépare sans être migrée. Une version d'avant ignorerait la suspension : ne pas y revenir avec une base restaurée.
 
 ## Réglages réseau
 `cors_origins` (20 au plus, `http(s)://hote[:port]` en minuscules, ni chemin ni `*` ni `null`) et `trusted_proxies` (32 adresses au plus). Vides par défaut : l'API applique alors ses options de démarrage.
 
-## Réseaux IMAP et horodatage
-`imap_allowed_networks` (CIDR, 64 au plus) : vide, tout est permis ; rempli, la connexion IMAP n'est ouverte que vers une adresse résolue qui y figure. Un mot de passe d'horodatage n'est enregistré, et une adresse en `http://` distante refusée avec lui, que pour ne jamais partir en clair.
+## Réseaux autorisés et horodatage
+`imap_allowed_networks` (CIDR, 64 au plus), « Réseaux autorisés » dans Réglages. Fermé par défaut :
+
+- Vide : un serveur IMAP ne se joint qu'à une adresse publique. Boucle locale, lien local (dont `169.254.169.254`, les métadonnées des hébergeurs), réseaux privés (RFC 1918, CGNAT, `fc00::/7`), multidiffusion et plages réservées sont refusés.
+- Rempli : seulement à une adresse de la liste, publique ou non. Pour un serveur interne en plus des serveurs publics : `192.168.1.20/32`, `0.0.0.0/0` et `::/0`.
+- Un réseau qui contient aussi des adresses publiques n'ouvre jamais une adresse interne : `0.0.0.0/0` ne donne pas accès à la machine elle-même.
+- L'adresse contrôlée est celle qui est jointe, après le DNS, à chaque connexion : essai, synchronisation, nettoyage. Le refus (`imap_address_refused`, `address` dans un bilan) dit où l'ouvrir, pas ce qui répond.
+- Horodatage : une adresse publique est toujours permise, puisque seule l'instance choisit ce service ; une adresse interne doit être dans la liste. Avec un relais HTTP (`HTTPS_PROXY`), c'est l'adresse du relais qui est contrôlée.
+Un mot de passe d'horodatage n'est enregistré, et une adresse en `http://` distante refusée avec lui, que pour ne jamais partir en clair.
 
 `mailbox_cleanup` (vrai par défaut) : faux coupe aussitôt tout nettoyage de boîte, chez tous les clients (`docs/nettoyage.md`).
 

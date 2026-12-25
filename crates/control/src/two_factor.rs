@@ -7,10 +7,10 @@ use crate::session::{
 };
 use crate::throttle::{Attempt, source_hash};
 use crate::users::{require_user_control, verify_password};
-use crate::{Access, Control, ControlError, Principal, Result, SecretScope, UserId, totp};
-use arcmail_core::{TenantId, Timestamp};
+use crate::{Access, Control, ControlError, Principal, Result, SecretScope, UserId, totp, trail};
+use arcmail_core::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use uuid::Uuid;
+use serde_json::json;
 
 const CHALLENGE_PREFIX: &str = "arcc_";
 /// Le temps de sortir son téléphone ; plus long pour installer une application.
@@ -68,17 +68,6 @@ pub struct SecondFactorStatus {
     /// Le réglage de l'instance l'impose à ce compte.
     pub required: bool,
     pub recovery_codes_left: u32,
-}
-
-/// Un retrait à inscrire au journal d'un client.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SecurityEvent {
-    pub id: String,
-    pub at: Timestamp,
-    /// `user:<id>` ou `operator`.
-    pub actor: String,
-    pub user: String,
-    pub tenant: TenantId,
 }
 
 struct Open {
@@ -498,7 +487,7 @@ impl Control {
         source: &str,
         port: SessionPort,
     ) -> Result<Session> {
-        let source = source_hash(source);
+        let (origin, source) = (source, source_hash(source));
         let lifetime = self.session_lifetime()?;
         self.write(|tx| {
             let now = self.now();
@@ -513,7 +502,7 @@ impl Control {
             }
             attempt.succeeded(tx)?;
             tx.execute("DELETE FROM challenges WHERE id = ?1", [&open.id])?;
-            open_session(tx, &open.user, &source, port, lifetime, now).map(Some)
+            open_session(self, tx, &open.user, origin, &source, port, lifetime, now).map(Some)
         })?
         .ok_or(ControlError::BadCode)
     }
@@ -538,7 +527,7 @@ impl Control {
         source: &str,
         port: SessionPort,
     ) -> Result<(Session, Vec<Secret>)> {
-        let source = source_hash(source);
+        let (origin, source) = (source, source_hash(source));
         let lifetime = self.session_lifetime()?;
         self.write(|tx| {
             let now = self.now();
@@ -550,7 +539,7 @@ impl Control {
             // Les sessions d'avant l'obligation ne valaient qu'un mot de passe.
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&open.user])?;
             tx.execute("DELETE FROM challenges WHERE user_id = ?1", [&open.user])?;
-            let session = open_session(tx, &open.user, &source, port, lifetime, now)?;
+            let session = open_session(self, tx, &open.user, origin, &source, port, lifetime, now)?;
             Ok(Some((session, codes)))
         })?
         .ok_or(ControlError::BadCode)
@@ -572,34 +561,17 @@ impl Control {
             forget_user(tx, &id)?;
             tx.execute("DELETE FROM sessions WHERE user_id = ?1", [&id])?;
             tx.execute("DELETE FROM known_sources WHERE user_id = ?1", [&id])?;
-            // Chez ses clients ; pour un compte sans rôle, chez tous : il les administrait.
-            let mut tenants: Vec<String> = tx
-                .prepare(
-                    "SELECT t.id FROM memberships m
-                     JOIN tenants t ON t.id = m.tenant_id AND t.deleted_at IS NULL
-                     WHERE m.user_id = ?1",
-                )?
-                .query_map([&id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            if tenants.is_empty() {
-                tenants = tx
-                    .prepare("SELECT id FROM tenants WHERE deleted_at IS NULL")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?;
-            }
-            for tenant in tenants {
-                tx.execute(
-                    "INSERT INTO security_events (id, at, actor, user_id, tenant_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        Uuid::now_v7().to_string(),
-                        self.now(),
-                        access.principal().to_string(),
-                        id,
-                        tenant
-                    ],
-                )?;
-            }
+            let tenants = trail::reached(tx, &id)?;
+            let actor = access.principal().to_string();
+            let data = json!({ "user": id });
+            trail::record(
+                tx,
+                self.now(),
+                &actor,
+                &tenants,
+                "second_factor_removed",
+                &data,
+            )?;
             tracing::warn!(
                 user = %id,
                 by = %access.principal(),
@@ -622,35 +594,5 @@ impl Control {
         id.ok_or(ControlError::NotFound)?
             .parse()
             .map_err(|_| ControlError::Corrupt("identifiant d'utilisateur"))
-    }
-
-    /// Les retraits pas encore inscrits au journal. Pour le moteur.
-    pub fn pending_security_events(&self) -> Result<Vec<SecurityEvent>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, at, actor, user_id, tenant_id FROM security_events ORDER BY id LIMIT 500",
-        )?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            out.push(SecurityEvent {
-                id: r.get(0)?,
-                at: r.get(1)?,
-                actor: r.get(2)?,
-                user: r.get(3)?,
-                tenant: r
-                    .get::<_, String>(4)?
-                    .parse()
-                    .map_err(|_| ControlError::Corrupt("identifiant de client"))?,
-            });
-        }
-        Ok(out)
-    }
-
-    pub fn acknowledge_security_event(&self, id: &str) -> Result<()> {
-        self.write(|tx| {
-            tx.execute("DELETE FROM security_events WHERE id = ?1", [id])?;
-            Ok(())
-        })
     }
 }

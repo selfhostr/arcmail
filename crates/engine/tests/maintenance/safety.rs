@@ -27,7 +27,7 @@ fn manifest(copies: &Path, snapshot: &str) -> PathBuf {
 /// Contrôle une sauvegarde nommée, et rend le nombre de messages abîmés qu'elle contient.
 fn damaged_in(copies: &Path, snapshot: &str, key: MasterKeySource) -> u64 {
     let check = verify_backup(&root(), copies, Some(snapshot), key).unwrap();
-    assert!(check.is_faithful(), "{snapshot} {check:?}");
+    assert!(is_sound(&check), "{snapshot} {check:?}");
     check.tenants.iter().map(|t| t.damaged_message_count).sum()
 }
 
@@ -154,6 +154,10 @@ fn two_versions_of_a_pack_do_not_overwrite_each_other() {
         restore_backup(&root(), copies.path(), name, target.path(), source(&key)).unwrap();
         let restored = reopen_restored(target, &key, &w);
         fill(&restored, 50, extra);
+        restored
+            .engine
+            .resume_backups(&root(), copies.path())
+            .unwrap();
         restored.clock.advance(60);
         let third = restored.engine.backup(&root(), copies.path()).unwrap();
         restored.clock.advance(60);
@@ -379,7 +383,7 @@ fn an_unreadable_newest_backup_is_not_skipped_in_silence() {
     let into = |n: &str| target.path().join(n);
     let refused = restore_backup(&root(), copies.path(), None, &into("a"), source(&key));
     match refused {
-        Err(EngineError::Backup(e)) => assert!(e.contains(&second.snapshot), "{e}"),
+        Err(EngineError::BackupUnusable { snapshot, .. }) => assert_eq!(snapshot, second.snapshot),
         other => panic!("{other:?}"),
     }
     assert!(verify_backup(&root(), copies.path(), None, source(&key)).is_err());
@@ -401,4 +405,50 @@ fn a_backup_that_panics_is_a_recorded_failure() {
     let status = w.engine.backup_status(&root()).unwrap();
     assert_eq!((status.failures, status.running_since), (1, None));
     assert!(backup_alert(&w));
+}
+
+/// Un jeton révoqué, une session fermée ou un utilisateur retiré depuis la sauvegarde ne reviennent pas
+/// en silence avec elle.
+#[test]
+fn a_restore_does_not_bring_back_withdrawn_accesses_in_silence() {
+    use arcmail_control::{NewApiToken, NewUser, Role};
+    let w = filled();
+    let key = paper_key(&w);
+    let control = w.engine.control();
+    let new = NewUser {
+        login: "parti",
+        password: PASSWORD,
+    };
+    let gone = control.create_user(&root(), new, false).unwrap();
+    let new = NewApiToken {
+        name: "volé",
+        role: Role::Auditor,
+        accounts: &[],
+        expires_at: None,
+    };
+    let (token, secret) = control.create_api_token(&w.admin, w.tenant, new).unwrap();
+    let session = control.login("admin-client", PASSWORD, "essai").unwrap();
+    let copies = on_disk();
+    w.engine.backup(&root(), copies.path()).unwrap();
+    control.revoke_api_token(&w.admin, w.tenant, token).unwrap();
+    control.logout(session.secret.expose()).unwrap();
+    control.delete_user(&root(), gone).unwrap();
+
+    let target = Arc::new(on_disk());
+    let report = restore_backup(&root(), copies.path(), None, target.path(), source(&key)).unwrap();
+    assert!(report.access.users.iter().any(|u| u.login == "parti"));
+    assert_eq!(report.access.tokens[0].id, token);
+    let back = reopen_restored(target, &key, &w);
+    let control = back.engine.control();
+    assert!(control.authenticate(secret.expose()).is_err());
+    assert!(control.authenticate(session.secret.expose()).is_err());
+    let told = || {
+        let mut all = back.engine.alerts(&root()).unwrap().into_iter();
+        all.find(|a| a.kind == AlertKind::AccessRestored)
+    };
+    let alert = told().unwrap();
+    assert!(alert.detail.contains("1 jeton"), "{}", alert.detail);
+    control.settle_restored_access(&root(), &[]).unwrap();
+    assert!(told().is_none());
+    assert!(control.authenticate(secret.expose()).is_err());
 }

@@ -1,5 +1,6 @@
 //! Gestion d'un client : comptes, archives, dossiers, rétention, gels, échecs, état.
 
+use crate::sync::REWOUND;
 use crate::{
     Alert, EngineError, Result,
     alerts::{AlertKind, lock},
@@ -95,6 +96,9 @@ fn clean_line(what: &str, value: &str, required: bool) -> Result<String> {
     Ok(value.to_owned())
 }
 
+/// Secondes pendant lesquelles un retour en arrière du serveur reste signalé.
+const REWOUND_SHOWN: i64 = 7 * 86_400;
+
 fn clean_archive(a: &NewArchive) -> Result<NewArchive> {
     let patterns = |list: &[String]| -> Result<Vec<String>> {
         list.iter()
@@ -136,8 +140,8 @@ impl Tenant {
                 format!("compte {}, archive {}", archive.account, archive.id)
             };
             let detail = format!(
-                "{owner} : {} message(s) archivé(s) à une autre taille que celle annoncée par le \
-                 serveur, peut-être tronqué(s) chez lui",
+                "{owner} : {} message(s) que le serveur a rendu(s) autrement qu'annoncé, avec des octets \
+                 nuls, ou autrement qu'à la première lecture : peut-être abîmé(s) chez lui",
                 m.count
             );
             alerts.push(Alert {
@@ -180,6 +184,39 @@ impl Tenant {
                 first_at: since,
                 last_at: since,
                 count: 1,
+            });
+        }
+        Ok(alerts)
+    }
+
+    /// Rien n'est perdu chez nous, mais du courrier a pu disparaître du serveur : quelqu'un doit le savoir.
+    fn rewound_alerts(&self, access: &Access) -> Result<Vec<Alert>> {
+        let since = self.now().saturating_sub(REWOUND_SHOWN);
+        let mut alerts = Vec::new();
+        for r in self.meta.rewound_accounts(since)? {
+            let account = match self.meta.account(r.account) {
+                Ok(account) => account,
+                // Supprimé depuis.
+                Err(arcmail_meta::Error::NotFound(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let owner = if access.can_read_account(self.id, r.account) {
+                format!("compte « {} »", account.settings.name)
+            } else {
+                format!("compte {}", r.account)
+            };
+            alerts.push(Alert {
+                kind: AlertKind::MailServerRewound,
+                severity: AlertKind::MailServerRewound.severity(),
+                subject: r.account.to_string(),
+                detail: format!(
+                    "{owner} : {REWOUND}, {} dossier(s) relu(s) en entier. Le courrier que le serveur \
+                     a perdu est encore dans l'archive.",
+                    r.folders
+                ),
+                first_at: r.first_at,
+                last_at: r.last_at,
+                count: r.folders,
             });
         }
         Ok(alerts)
@@ -757,6 +794,7 @@ impl TenantHandle {
         let mut alerts = self.0.alerts.list();
         alerts.extend(self.0.size_alerts(access)?);
         alerts.extend(self.0.refusal_alerts(access)?);
+        alerts.extend(self.0.rewound_alerts(access)?);
         alerts.extend(self.0.cleanup_alerts(access)?);
         alerts.extend(self.0.expiry_alert(access)?);
         // Les plus graves d'abord, calculées comprises.

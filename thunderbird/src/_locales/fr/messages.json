@@ -8,6 +8,12 @@
   "serverAddress": {
     "message": "Adresse du serveur"
   },
+  "cleartext": {
+    "message": "Non chiffré : mot de passe et mails passent en clair."
+  },
+  "clearShort": {
+    "message": "Non chiffré"
+  },
   "addressLocked": {
     "message": "Imposée par votre organisation."
   },

@@ -130,6 +130,11 @@ CREATE TABLE security_events (
     tenant_id TEXT NOT NULL
 );
 ",
+    // Les droits, les jetons et les connexions vont aussi aux journaux, pas seulement les retraits.
+    "
+ALTER TABLE security_events ADD COLUMN kind TEXT NOT NULL DEFAULT 'second_factor_removed';
+ALTER TABLE security_events ADD COLUMN data TEXT NOT NULL DEFAULT '{}';
+",
 ];
 
 const BUSY_TIMEOUT: Duration = Duration::from_secs(15);

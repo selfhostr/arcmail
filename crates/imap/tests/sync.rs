@@ -3,10 +3,12 @@
 mod common;
 
 use arcmail_core::{Checkpoint, Origin};
-use arcmail_imap::{CancelToken, FolderFilter, ImapError, Progress, SpecialUse, sync_archive};
+use arcmail_imap::{
+    CancelToken, FolderFilter, ImapError, MinRate, Progress, SpecialUse, sync_archive,
+};
 use common::{
     ARCHIVE, config,
-    server::{Bad, PASSWORD, Server, State},
+    server::{self, Act, Bad, DATE, Hook, PASSWORD, Server, State},
     sink::MemorySink,
     sync,
 };
@@ -99,14 +101,19 @@ async fn never_writes_on_the_server() {
             .collect()
     };
     let before = server.with(flags);
-    let report = sync(&config(server.port, PASSWORD), &MemorySink::default()).await;
-    assert!(report.is_complete());
+    let sink = MemorySink::default();
+    for trust_status in [false, true] {
+        let mut cfg = config(server.port, PASSWORD);
+        cfg.trust_status = trust_status;
+        assert!(sync(&cfg, &sink).await.is_complete());
+    }
     let commands = server.commands();
     for command in &commands {
         let allowed = [
             "CAPABILITY",
             "AUTHENTICATE PLAIN",
             "LIST ",
+            "STATUS ",
             "EXAMINE ",
             "UID SEARCH ",
             "UID FETCH ",
@@ -349,6 +356,156 @@ async fn broken_streams_end_in_a_visible_error() {
     }
 }
 
+/// Exécute la commande après avoir envoyé ces lignes, à chaque fois qu'elle commence par `verb`.
+fn flood(verb: &'static str, lines: String) -> Hook {
+    Box::new(move |_, command| match command.starts_with(verb) {
+        true => Act::With(lines.clone()),
+        false => Act::Go,
+    })
+}
+
+/// Une réponse sans fin remplissait la mémoire de tous les clients : chaque commande a la sienne, bornée.
+#[tokio::test]
+async fn endless_answers_are_cut_short() {
+    let long = |head: &str, line: usize, lines: usize| {
+        let line = format!("{head}{}\r\n", " 1".repeat(line / 2));
+        line.repeat(lines)
+    };
+    let many: String = (0..20_001)
+        .map(|n| format!("* LIST () \"/\" d{n}\r\n"))
+        .collect();
+    let cases = [
+        ("CAPABILITY", long("* CAPABILITY", 50_000, 2)),
+        ("LIST", long("* X", 900_000, 19)),
+        ("LIST", long("* X", 1_100_000, 1)),
+        ("LIST", many),
+        ("UID SEARCH", long("* SEARCH", 900_000, 19)),
+        ("EXAMINE", long("* X", 900_000, 19)),
+        ("UID FETCH", long("* X", 900_000, 19)),
+    ];
+    for (verb, lines) in cases {
+        let server = Server::start(two_folders).await;
+        server.with(|s| s.hook = Some(flood(verb, lines)));
+        let mut cfg = config(server.port, PASSWORD);
+        cfg.max_attempts = 2;
+        let report = sync(&cfg, &MemorySink::default()).await;
+        assert!(!report.is_complete(), "{verb}");
+        let folder = report.folders.first().and_then(|f| f.error.clone());
+        let said = report.error.map(|e| e.to_string()).or(folder);
+        let said = said.unwrap_or_else(|| "messages en échec".into());
+        assert!(
+            ["démesurée", "trop longue", "trop de dossiers", "casse"]
+                .iter()
+                .any(|w| said.contains(w)),
+            "{verb} : {said}"
+        );
+    }
+}
+
+/// Un octet de temps en temps n'est pas du silence : sans débit minimal, chaque message coûterait une
+/// demi-heure et trois essais.
+#[tokio::test]
+async fn a_dripping_server_gives_its_place_back() {
+    let slow = |server: &Server| {
+        let mut cfg = config(server.port, PASSWORD);
+        cfg.min_rate = MinRate {
+            window: Duration::from_millis(60),
+            bytes: 1000,
+        };
+        cfg
+    };
+    let started = Instant::now();
+    let server = Server::start(big_inbox(30)).await;
+    server.with(|s| {
+        s.hook = Some(Box::new(|_, command| {
+            match command.contains("BODY.PEEK[]") {
+                true => Act::Drip,
+                false => Act::Go,
+            }
+        }));
+    });
+    let report = sync(&slow(&server), &MemorySink::default()).await;
+    let error = report.folders[0].error.clone().unwrap();
+    assert!(error.contains("compte-gouttes"), "{error}");
+    assert!(server.with(|s| s.commands.iter().filter(|c| c.contains("BODY")).count()) < 10);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    // Un seul message lent : les autres passent, lui est retenté au passage suivant.
+    server.with(|s| {
+        s.hook = Some(Box::new(|_, command| {
+            let set = command.split(' ').nth(2).unwrap_or_default();
+            let hit = command.contains("BODY.PEEK[]") && (set == "3" || set.contains(':'));
+            if hit { Act::Drip } else { Act::Go }
+        }));
+    });
+    let sink = MemorySink::default();
+    let report = sync(&slow(&server), &sink).await;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!(sink.count(), 29);
+    server.with(|s| s.hook = None);
+    assert!(sync(&slow(&server), &sink).await.is_complete());
+    assert_exactly_once(&server, &sink);
+}
+
+/// La place en mémoire se prend sur la taille annoncée : ce qui la dépasse de loin est redemandé seul,
+/// avec la place qu'il lui faut.
+#[tokio::test]
+async fn understated_sizes_do_not_enter_unannounced() {
+    let server = Server::start(|s| {
+        for n in 1..=6 {
+            s.add("INBOX", mail(n));
+        }
+        s.add("INBOX", vec![b'x'; 300_000]);
+        s.bad.insert(7, Bad::Announced(10));
+    })
+    .await;
+    let sink = MemorySink::default();
+    let mut cfg = config(server.port, PASSWORD);
+    cfg.max_message_bytes = 1 << 20;
+    let report = sync(&cfg, &sink).await;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!((sink.count(), report.folders[0].size_mismatches), (7, 1));
+    // Le lot, puis seul à sa taille annoncée : arrêtés dès l'annonce du contenu. Puis avec sa vraie place,
+    // deux fois puisque la taille est fausse.
+    let asked = |c: &&String| c.contains("BODY.PEEK[]") && c.contains('7');
+    let commands = server.commands();
+    assert_eq!(commands.iter().filter(asked).count(), 4, "{commands:?}");
+}
+
+/// Une boîte garde ses messages même si leurs drapeaux n'ont pas de sens.
+#[tokio::test]
+async fn absurd_flags_do_not_cost_the_message() {
+    let server = Server::start(|s| {
+        s.put("INBOX", mail(1), DATE, &"a ".repeat(5000));
+        s.put("INBOX", mail(2), DATE, &"b".repeat(5000));
+        s.put("INBOX", mail(3), DATE, "\\Seen Perso");
+    })
+    .await;
+    let sink = MemorySink::default();
+    let report = sync(&config(server.port, PASSWORD), &sink).await;
+    assert!(report.is_complete(), "{report:?}");
+    assert_exactly_once(&server, &sink);
+    let flags = |uid| sink.with(|s| s.messages[&("INBOX".to_owned(), 7, uid)].flags.len());
+    assert_eq!((flags(1), flags(2), flags(3)), (100, 0, 2));
+}
+
+#[tokio::test]
+async fn unreasonable_folder_names_are_left_out_and_said() {
+    for name in ["d/".repeat(150), "x".repeat(1001)] {
+        let server = Server::start(|s| {
+            two_folders(s);
+            s.add(&name, mail(7));
+        })
+        .await;
+        let sink = MemorySink::default();
+        let report = sync(&config(server.port, PASSWORD), &sink).await;
+        let error = report.error.map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("1 dossier(s) illisible(s)"), "{error}");
+        // Les autres sont archivés.
+        assert_eq!(sink.count(), 6);
+    }
+}
+
 #[tokio::test]
 async fn silent_server() {
     let server = Server::start(two_folders).await;
@@ -449,6 +606,15 @@ async fn folder_errors_are_reported() {
     let report = sync(&config(server.port, PASSWORD), &sink).await;
     assert!(report.folders[1].error.is_some(), "{report:?}");
     assert_eq!(sink.count(), 1);
+
+    // Un octet nul encodé : la base le retire, les deux noms y seraient le même dossier.
+    let server = Server::start(|s| {
+        s.add("Projets", mail(1));
+        s.add("Projets&AAA-", mail(2));
+    })
+    .await;
+    let report = sync(&config(server.port, PASSWORD), &MemorySink::default()).await;
+    assert!(report.folders[1].error.is_some(), "{report:?}");
 }
 
 #[tokio::test]
@@ -475,6 +641,443 @@ async fn sparse_uids_and_no_uidnext() {
         assert_exactly_once(&server, &sink);
         assert!(server.commands().len() < 40, "{:?}", server.commands());
     }
+}
+
+/// Une boîte à quatre dossiers, déjà archivée, et de quoi la relever en se fiant aux états annoncés.
+async fn settled() -> (Server, MemorySink, arcmail_imap::ImapConfig) {
+    let server = Server::start(|s| {
+        two_folders(s);
+        s.folder("Vide").next = 57;
+        s.add("guillemet\"et\\barre", mail(8));
+        // Son dernier message est parti avant d'avoir été vu : UIDNEXT ne suit plus le dernier archivé.
+        s.add("Trou", mail(9));
+        s.folder("Trou").next = 5;
+    })
+    .await;
+    let mut cfg = config(server.port, PASSWORD);
+    cfg.connections = 3;
+    let sink = MemorySink::default();
+    assert!(sync(&cfg, &sink).await.is_complete());
+    cfg.trust_status = true;
+    server.with(|s| s.commands.clear());
+    (server, sink, cfg)
+}
+
+fn examined(server: &Server) -> Vec<String> {
+    let commands = server.commands();
+    let examined = commands.iter().filter_map(|c| c.strip_prefix("EXAMINE "));
+    let mut names: Vec<_> = examined.map(|n| n.trim_matches('"').to_owned()).collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn nothing_new_costs_one_connection_and_one_question() {
+    let (server, sink, cfg) = settled().await;
+    let report = sync(&cfg, &sink).await;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!((report.connections, report.folders.len()), (1, 5));
+    // Dans le doute, celui dont les nombres ne tombent pas juste s'ouvre.
+    assert_eq!(examined(&server), ["Trou"]);
+    let logins = server
+        .commands()
+        .iter()
+        .filter(|c| c.starts_with("AUTH"))
+        .count();
+    assert_eq!(logins, 1);
+
+    // Du neuf : ce dossier-là seulement.
+    server.with(|s| {
+        s.folder("Trou").next = 2;
+        s.add("Clients/&AMk-t&AOk-", mail(10));
+        s.commands.clear();
+    });
+    let report = sync(&cfg, &sink).await;
+    assert_eq!(report.folders.iter().map(|f| f.stored).sum::<u64>(), 1);
+    assert_eq!(examined(&server), ["Clients/&AMk-t&AOk-"]);
+    assert_exactly_once(&server, &sink);
+}
+
+#[tokio::test]
+async fn announced_states_never_hide_a_message() {
+    // Il arrive entre la demande d'état et l'ouverture : pris tout de suite si le dossier s'ouvre, sinon
+    // au passage suivant.
+    let (server, sink, cfg) = settled().await;
+    server.with(|s| {
+        s.add("INBOX", mail(20));
+        let mut late = Some(());
+        s.hook = Some(Box::new(move |folders, command| {
+            if command.starts_with("EXAMINE") && late.take().is_some() {
+                for name in ["INBOX", "Vide"] {
+                    let folder = folders.iter_mut().find(|f| f.name == name).unwrap();
+                    let copy = folder.next;
+                    let body = mail(30 + copy);
+                    let message = server::Msg {
+                        body,
+                        flags: String::new(),
+                        date: DATE.into(),
+                    };
+                    folder.messages.insert(copy, message);
+                    folder.next += 1;
+                }
+            }
+            Act::Go
+        }));
+    });
+    let report = sync(&cfg, &sink).await;
+    assert_eq!(report.folders[0].stored, 2, "{report:?}");
+    assert_eq!(sync(&cfg, &sink).await.folders[2].stored, 1);
+    assert_exactly_once(&server, &sink);
+
+    // Dossier recréé : mêmes nombres, autre numérotation.
+    let (server, sink, cfg) = settled().await;
+    server.with(|s| {
+        let folder = s.folder("INBOX");
+        folder.validity = 8;
+        for (n, message) in folder.messages.values_mut().enumerate() {
+            message.body = mail(40 + u32::try_from(n).unwrap());
+        }
+    });
+    assert_eq!(sync(&cfg, &sink).await.folders[0].stored, 3);
+
+    // Un échec à retenter ouvre le dossier, même si rien n'y est neuf.
+    let (server, sink, cfg) = settled().await;
+    server.with(|s| {
+        s.add("INBOX", mail(50));
+        s.bad.insert(4, Bad::Refuse);
+    });
+    assert_eq!(sync(&cfg, &sink).await.folders[0].failed, 1);
+    server.with(|s| s.bad.clear());
+    assert_eq!(sync(&cfg, &sink).await.folders[0].stored, 1);
+    assert_exactly_once(&server, &sink);
+}
+
+/// Un serveur qui répond mal à STATUS se relève comme avant.
+#[tokio::test]
+async fn bad_answers_to_status_open_everything() {
+    let all = [
+        "Clients/&AMk-t&AOk-",
+        "INBOX",
+        "Trou",
+        "Vide",
+        "guillemet\\\"et\\\\barre",
+    ];
+    type Answer = fn() -> Act;
+    let answers: [(&str, Answer); 9] = [
+        ("refus", || Act::Instead("NO non".into())),
+        ("inconnue", || Act::Instead("BAD quoi".into())),
+        ("rien", || Act::Instead("OK fait".into())),
+        ("autre dossier", || {
+            Act::Instead("OK fait\r\n* STATUS Autre (MESSAGES 0 UIDNEXT 4 UIDVALIDITY 7)".into())
+        }),
+        ("double", || {
+            Act::With("* STATUS INBOX (MESSAGES 0 UIDNEXT 1 UIDVALIDITY 7)\r\n".into())
+        }),
+        ("illisible", || Act::With("* STATUS ((((\r\n".into())),
+        ("coupure avant", || Act::CutBefore),
+        ("coupure après", || Act::CutAfter),
+        ("compte-gouttes", || Act::Drip),
+    ];
+    for (name, answer) in answers {
+        let (server, sink, mut cfg) = settled().await;
+        cfg.min_rate = MinRate {
+            window: Duration::from_millis(50),
+            bytes: 1000,
+        };
+        server.with(|s| {
+            for folder in ["INBOX", "Vide"] {
+                s.add(folder, mail(60));
+            }
+            s.hook = Some(Box::new(move |_, command| {
+                match command.starts_with("STATUS") {
+                    true => answer(),
+                    false => Act::Go,
+                }
+            }));
+        });
+        let report = sync(&cfg, &sink).await;
+        assert!(report.is_complete(), "{name} : {report:?}");
+        assert_exactly_once(&server, &sink);
+        assert_eq!(examined(&server), all, "{name}");
+        let broken = name.starts_with("coupure") || name == "compte-gouttes";
+        assert_eq!(report.status_unusable, broken, "{name}");
+        assert!(report.connections >= 1);
+    }
+}
+
+#[tokio::test]
+async fn cut_at_every_byte_while_asking_for_states() {
+    let (server, sink, cfg) = settled().await;
+    let before = server.with(|s| s.total_sent);
+    sync(&cfg, &sink).await;
+    let total = server.with(|s| s.total_sent) - before;
+    for at in (0..total).step_by(3) {
+        let n = u32::try_from(at).unwrap();
+        server.with(|s| {
+            s.add("INBOX", mail(1000 + n));
+            s.cuts = [at].into();
+            s.sent = 0;
+        });
+        let report = sync(&cfg, &sink).await;
+        assert!(report.is_complete(), "coupure à {at} : {report:?}");
+        assert_exactly_once(&server, &sink);
+    }
+}
+
+/// Un serveur qui se trompe sur UIDNEXT ferait sauter des messages dans un bilan « réussi ».
+#[tokio::test]
+async fn a_low_uidnext_skips_nothing() {
+    for announced in [0, 1, 5, 11, 4_000_000_000] {
+        let server = Server::start(|s| {
+            for n in 1..=10 {
+                s.add("INBOX", mail(n));
+            }
+            s.uid_next = Some(announced);
+        })
+        .await;
+        let sink = MemorySink::default();
+        assert!(
+            sync(&config(server.port, PASSWORD), &sink)
+                .await
+                .is_complete()
+        );
+        assert_eq!(sink.count(), 10, "UIDNEXT {announced}");
+        // Il ne bouge plus, un message arrive quand même.
+        server.with(|s| s.add("INBOX", mail(11)));
+        assert!(
+            sync(&config(server.port, PASSWORD), &sink)
+                .await
+                .is_complete()
+        );
+        assert_exactly_once(&server, &sink);
+    }
+}
+
+/// Un message avec son identifiant, reçu le jour dit.
+fn letter(s: &mut State, n: u32, day: u32) -> u32 {
+    let body = format!(
+        "Message-ID: <{n}@exemple>\r\nSubject: {n}\r\n\r\n{}\r\n",
+        "x".repeat(10 + n as usize)
+    );
+    let date = format!("{day:02}-Jul-2020 02:44:25 +0000");
+    s.put("INBOX", body, &date, "")
+}
+
+/// Trente messages archivés, puis le serveur revient à ses vingt premiers et en reçoit `new` autres.
+async fn rolled_back(new: u32) -> (Server, MemorySink, arcmail_imap::ImapConfig) {
+    let server = Server::start(|s| {
+        for n in 1..=30 {
+            letter(s, n, 1);
+        }
+    })
+    .await;
+    let cfg = config(server.port, PASSWORD);
+    let sink = MemorySink::default();
+    assert!(sync(&cfg, &sink).await.is_complete());
+    server.with(|s| {
+        let folder = s.folder("INBOX");
+        folder.messages.retain(|uid, _| *uid <= 20);
+        folder.next = 21;
+        for n in 1..=new {
+            letter(s, 100 + n, 9);
+        }
+        s.commands.clear();
+    });
+    (server, sink, cfg)
+}
+
+fn on_the_server_and_archived(server: &Server, sink: &MemorySink) {
+    server.with(|s| {
+        for (uid, message) in &s.folder("INBOX").messages {
+            let held = sink.with(|s| s.messages.get(&("INBOX".into(), 7, *uid)).cloned());
+            assert_eq!(held.map(|m| m.raw), Some(message.body.clone()), "UID {uid}");
+        }
+    });
+}
+
+fn bodies_read(server: &Server) -> usize {
+    let commands = server.commands();
+    commands
+        .iter()
+        .filter(|c| c.contains("BODY.PEEK[])"))
+        .count()
+}
+
+/// Un serveur remis à une sauvegarde redonne des UID déjà vus : ceux-là aussi sont à archiver.
+#[tokio::test]
+async fn a_server_put_back_to_a_backup_loses_nothing() {
+    // En dessous, juste sous, exactement au dernier UID archivé, puis au-delà.
+    for new in [1, 9, 10, 11, 200] {
+        let (server, sink, mut cfg) = rolled_back(new).await;
+        // Chaque passage s'en rend compte, sauf quand UIDNEXT retombe juste : le dossier ne s'ouvre qu'à
+        // l'ouverture complète du jour, ou au message suivant.
+        cfg.trust_status = new != 10;
+        let report = sync(&cfg, &sink).await;
+        assert!(
+            report.is_complete() && report.folders[0].rewound,
+            "{report:?}"
+        );
+        on_the_server_and_archived(&server, &sink);
+        let certain = new < 10;
+        let batches = usize::try_from(new.div_ceil(50)).unwrap();
+        assert_eq!(
+            sink.with(|s| s.rewinds.clone()),
+            [("INBOX".into(), certain)]
+        );
+        // Les anciens sont toujours là, et rien de ce qui était déjà archivé n'a été repris.
+        let replaced = usize::try_from(new.min(10)).unwrap();
+        assert_eq!(sink.with(|s| s.older.len()), replaced);
+        assert_eq!(report.folders[0].stored, u64::from(new));
+        assert_eq!(report.folders[0].already_present, 0);
+        assert_eq!(bodies_read(&server), batches);
+
+        // Une fois suffit.
+        cfg.trust_status = false;
+        let report = sync(&cfg, &sink).await;
+        assert!(report.is_complete() && !report.folders[0].rewound);
+        assert_eq!(bodies_read(&server), batches);
+        assert_eq!(sink.with(|s| s.rewinds.len()), 1);
+    }
+}
+
+/// Le témoin n'est pas forcément le dernier archivé : quelqu'un a déjà effacé les derniers arrivés, ou le
+/// serveur ne sait pas décrire celui-là.
+#[tokio::test]
+async fn reused_numbers_show_even_when_the_last_ones_are_gone() {
+    let (server, sink, mut cfg) = rolled_back(60).await;
+    cfg.trust_status = true;
+    server.with(|s| {
+        s.folder("INBOX")
+            .messages
+            .retain(|uid, _| !(23..=30).contains(uid));
+        let mut first = true;
+        s.hook = Some(Box::new(move |_, command| {
+            let describes = command.contains("HEADER.FIELDS");
+            match describes && std::mem::take(&mut first) {
+                true => Act::Instead("NO pas maintenant".into()),
+                false => Act::Go,
+            }
+        }));
+    });
+    let report = sync(&cfg, &sink).await;
+    assert!(report.folders[0].rewound, "{report:?}");
+    on_the_server_and_archived(&server, &sink);
+}
+
+/// Un dossier rendu vide : vu tout de suite. Au premier message, UIDNEXT retomberait parfois juste.
+#[tokio::test]
+async fn a_folder_put_back_empty_is_noticed_before_any_mail() {
+    let server = Server::start(|s| _ = letter(s, 1, 1)).await;
+    let mut cfg = config(server.port, PASSWORD);
+    let sink = MemorySink::default();
+    assert!(sync(&cfg, &sink).await.is_complete());
+    cfg.trust_status = true;
+    server.with(|s| {
+        let folder = s.folder("INBOX");
+        folder.messages.clear();
+        folder.next = 1;
+    });
+    assert!(sync(&cfg, &sink).await.folders[0].rewound);
+    server.with(|s| letter(s, 2, 9));
+    let report = sync(&cfg, &sink).await;
+    assert_eq!(report.folders[0].stored, 1);
+    on_the_server_and_archived(&server, &sink);
+}
+
+#[tokio::test]
+async fn a_reread_resumes_after_any_cut() {
+    let (server, sink, cfg) = rolled_back(8).await;
+    let before = server.with(|s| s.total_sent);
+    assert!(sync(&cfg, &sink).await.is_complete());
+    let total = server.with(|s| s.total_sent) - before;
+    for at in (0..total).step_by(37) {
+        let (server, sink, cfg) = rolled_back(8).await;
+        server.with(|s| (s.cuts, s.sent) = ([at].into(), 0));
+        let report = sync(&cfg, &sink).await;
+        assert!(report.is_complete(), "coupure à {at} : {report:?}");
+        on_the_server_and_archived(&server, &sink);
+    }
+}
+
+/// Un serveur qui décrit mal ses messages, ou annonce n'importe quoi, ne fait rien relire.
+#[tokio::test]
+async fn small_lies_are_not_reused_numbers() {
+    let (server, sink, cfg) = rolled_back(0).await;
+    server.with(|s| {
+        s.folder("INBOX").next = 31;
+        s.bad = (1..=20).map(|uid| (uid, Bad::Announced(5))).collect();
+    });
+    let report = sync(&cfg, &sink).await;
+    assert!(
+        report.is_complete() && !report.folders[0].rewound,
+        "{report:?}"
+    );
+    // UIDNEXT trop bas alors que des messages sont au-delà : il ne prouve rien.
+    server.with(|s| (s.bad.clear(), s.uid_next = Some(5)));
+    let report = sync(&cfg, &sink).await;
+    assert!(
+        report.is_complete() && !report.folders[0].rewound,
+        "{report:?}"
+    );
+    assert_eq!(bodies_read(&server), 0);
+}
+
+/// Un octet nul est la marque d'un fichier mal relu, même à la bonne taille.
+#[tokio::test]
+async fn a_zeroed_message_is_read_again_then_kept_and_told() {
+    let server = Server::start(|s| {
+        for n in 1..=4 {
+            letter(s, n, 1);
+        }
+        // L'un l'est toujours, l'autre une seule fois.
+        s.bad = [(2, Bad::Zeroed), (3, Bad::ZeroedOnce)].into();
+    })
+    .await;
+    let sink = MemorySink::default();
+    let mut cfg = config(server.port, PASSWORD);
+    let report = sync(&cfg, &sink).await;
+    assert!(report.is_complete(), "{report:?}");
+    assert_eq!((report.folders[0].stored, report.folders[0].failed), (4, 0));
+    assert_eq!(report.folders[0].size_mismatches, 1);
+    let raw = |uid| sink.with(|s| s.messages[&("INBOX".into(), 7, uid)].raw.clone());
+    let original = |uid| server.with(|s| s.folder("INBOX").messages[&uid].body.clone());
+    assert_eq!(raw(3), original(3));
+    assert!(raw(2).contains(&0));
+
+    // Relu une fois par jour, pas à chaque passage : la bonne version finit par s'ajouter. Un autre,
+    // disparu du serveur, n'est pas un échec de plus.
+    sink.with(|s| s.given_up = vec![1, 2]);
+    server.with(|s| {
+        s.bad.clear();
+        s.folder("INBOX").messages.remove(&1);
+    });
+    cfg.trust_status = true;
+    sync(&cfg, &sink).await;
+    assert!(raw(2).contains(&0));
+    cfg.trust_status = false;
+    let report = sync(&cfg, &sink).await;
+    assert_eq!((report.folders[0].stored, report.folders[0].failed), (1, 0));
+    assert_eq!(raw(2), original(2));
+}
+
+/// La taille annoncée au moment de former le lot vaut quand la réponse au corps ne la répète pas.
+#[tokio::test]
+async fn a_shortened_message_is_never_taken_for_whole() {
+    let server = Server::start(|s| {
+        for n in 1..=3 {
+            s.add("INBOX", mail(n));
+        }
+        s.bad = [(1, Bad::Half), (2, Bad::Piece)].into();
+    })
+    .await;
+    let sink = MemorySink::default();
+    let report = sync(&config(server.port, PASSWORD), &sink).await;
+    assert!(report.is_complete(), "{report:?}");
+    // Lu deux fois pareil : gardé, mais l'écart se dit. Un morceau, lui, n'est pas un message.
+    assert_eq!(report.folders[0].size_mismatches, 1);
+    let failures = sink.failures("INBOX");
+    assert_eq!(failures.keys().copied().collect::<Vec<_>>(), [2]);
+    assert!(failures[&2].contains("aucun contenu"));
 }
 
 #[tokio::test]

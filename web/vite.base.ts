@@ -1,6 +1,7 @@
 // La configuration Vite commune aux deux applications.
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { brotliCompressSync, gzipSync, constants as zlib } from 'node:zlib';
 import babel from '@rolldown/plugin-babel';
 import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
@@ -30,6 +31,26 @@ function rootFiles(files: Record<string, { path: string; type: string }>): Plugi
   };
 }
 
+/** Les voisins `.br` et `.gz` des fichiers de texte, que le serveur sert tels quels : il ne compresse rien lui-même. */
+function precompress(): Plugin {
+  return {
+    name: 'arcmail-precompress',
+    apply: 'build',
+    writeBundle(options, bundle) {
+      for (const name of Object.keys(bundle)) {
+        if (!/\.(js|css|html|svg)$/.test(name)) continue;
+        const file = join(options.dir ?? '', name);
+        const raw = readFileSync(file);
+        const br = brotliCompressSync(raw, {
+          params: { [zlib.BROTLI_PARAM_QUALITY]: zlib.BROTLI_MAX_QUALITY },
+        });
+        writeFileSync(`${file}.br`, br);
+        writeFileSync(`${file}.gz`, gzipSync(raw, { level: 9 }));
+      }
+    },
+  };
+}
+
 export function arcmailApp(root: string, ports: { dev: number; preview: number; api: number }) {
   const api = process.env.ARCMAIL_API_URL ?? `http://localhost:${ports.api}`;
   // Sans `changeOrigin` : le serveur exige une origine égale à l'hôte.
@@ -43,6 +64,7 @@ export function arcmailApp(root: string, ports: { dev: number; preview: number; 
         'theme-init.js': { path: join(root, '../../packages/ui/src/theme-init.js'), type: 'text/javascript' },
         'favicon.svg': { path: join(root, 'favicon.svg'), type: 'image/svg+xml' },
       }),
+      precompress(),
     ],
     // Le worker du faux serveur n'entre jamais dans une vraie construction.
     publicDir: mode === 'mock' ? join(root, '../../packages/api/mock-public') : false,

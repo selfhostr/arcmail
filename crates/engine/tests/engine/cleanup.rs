@@ -341,6 +341,236 @@ fn each_rule_alone_protects_its_message() {
     });
 }
 
+/// `LIST` rend aussi les dossiers publics de l'entreprise et ceux que d'autres partagent.
+#[test]
+fn shared_folders_are_archived_but_never_emptied() {
+    block_on(async {
+        let shared = ["Public/Factures", "Shared/Direction"];
+        let lab = Lab::new(|s| {
+            s.capabilities = Some(format!("{CAPABILITIES} NAMESPACE"));
+            s.namespaces = Some(r#"(("" "/")) (("Shared/" "/")) (("Public/" "/"))"#.into());
+            plain(3)(s);
+            for (at, name) in shared.iter().enumerate() {
+                for n in 0..3 {
+                    s.put(name, body(10 + 10 * at + n), &ago(400), "\\Seen");
+                }
+            }
+        })
+        .await;
+        lab.settle().await;
+        // Archivés comme le reste.
+        assert_eq!(lab.w.contents()[&lab.archive].len(), 9);
+        let preview = lab.enable(&months(90)).await;
+        assert_eq!(preview.count, 3);
+        let set_aside: Vec<_> = preview
+            .folders
+            .iter()
+            .filter(|f| f.kept.get(&KeptReason::Shared) == Some(&3) && f.count == 0)
+            .map(|f| f.path.0.join("/"))
+            .collect();
+        assert_eq!(set_aside, shared);
+
+        let run = lab.pass().await;
+        assert_eq!((run.failure.clone(), run.removed), (None, 3));
+        assert_eq!(kept(&run), [("shared", 6)]);
+        assert_eq!(lab.uids("INBOX"), [0; 0]);
+        for name in shared {
+            assert_eq!(lab.uids(name).len(), 3, "{name}");
+            let opened = format!("SELECT \"{name}\"");
+            assert!(!lab.server.commands().contains(&opened), "{name}");
+        }
+    });
+}
+
+/// Deux boîtes d'un même client sur un serveur muet n'arrêtent pas le nettoyage des autres clients.
+#[test]
+fn one_tenant_never_takes_every_cleanup_place() {
+    block_on(async {
+        let patient = |c: &mut EngineConfig| c.cleanup.io_timeout = Duration::from_secs(60);
+        let lab = Lab::with(plain(2), patient).await;
+        let (_, archive) = connect(&lab.w, &lab.server, "bob", server::PASSWORD);
+        let bob = lab.t().archive(&lab.w.admin, archive).unwrap().account;
+
+        let (tenant, admin, _, _) = populate(&lab.w.engine, "second");
+        let other = lab.w.engine.tenant(&admin, tenant).unwrap();
+        let theirs = Server::start(|s| {
+            s.capabilities = Some(CAPABILITIES.into());
+            plain(2)(s);
+        })
+        .await;
+        let settings = crate::sync::settings(&theirs, "alice");
+        let secret = Secret::new(server::PASSWORD.to_owned());
+        let account = other.create_account(&admin, &settings, Some(&secret));
+        let account = account.unwrap();
+        let second = other.create_archive(&admin, account, &named("I")).unwrap();
+
+        lab.sync().await;
+        for (t, access, archive) in [(&lab.t(), &lab.w.admin, archive), (&other, &admin, second)] {
+            let ticket = t.sync_now(access, archive).unwrap();
+            assert_eq!(ticket.wait().await.unwrap().failure, None);
+        }
+        lab.backup();
+        lab.w.live(DAY);
+        other.clock(&root()).unwrap();
+        lab.enable(&months(90)).await;
+        for (t, access, account, address) in [
+            (&lab.t(), &lab.w.admin, bob, "bob@example.org"),
+            (&other, &admin, account, ADDRESS),
+        ] {
+            let ticket = t.preview_cleanup(access, account, &months(90)).unwrap();
+            ticket.wait().await;
+            let preview = t.cleanup_status(access, account).unwrap().preview.unwrap();
+            t.enable_cleanup(access, account, preview.id, address)
+                .unwrap();
+        }
+
+        lab.server.with(|s| s.mute = Some(("LIST".into(), 100)));
+        let _stuck: Vec<_> = [lab.account, bob]
+            .map(|a| lab.t().run_cleanup(&lab.w.admin, a).unwrap())
+            .into();
+        let ticket = other.run_cleanup(&admin, account).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), ticket.wait())
+            .await
+            .expect("le second client attend le premier");
+        let run = other
+            .cleanup_status(&admin, account)
+            .unwrap()
+            .last_run
+            .unwrap();
+        assert_eq!((run.failure, run.removed), (None, 2));
+        lab.w.engine.shutdown().await;
+    });
+}
+
+/// Un passage qui n'en finit pas rend sa place : rien n'est supprimé à moitié, le reste attend.
+#[test]
+fn an_endless_pass_gives_its_place_back() {
+    block_on(async {
+        let lab = Lab::new(plain(3)).await;
+        lab.settle().await;
+        lab.enable(&months(90)).await;
+        let lab = lab.reopen(|c| c.cleanup.max_duration = Duration::ZERO);
+        let run = lab.pass().await;
+        assert_eq!(run.failure.unwrap().kind, CleanupFailureKind::Connection);
+        assert_eq!((run.removed, lab.uids("INBOX").len()), (0, 3));
+        assert_eq!(lab.flagged_deleted(), [0; 0]);
+        let lab = lab.reopen(|_| {});
+        assert_eq!(lab.pass().await.removed, 3);
+    });
+}
+
+/// Une première lecture abîmée, mais de la bonne taille, ne se voit ni dans l'archive ni dans la
+/// sauvegarde : seul le serveur a encore l'original.
+#[test]
+fn an_original_unlike_its_archived_copy_stays() {
+    block_on(async {
+        let lab = Lab::new(|s| {
+            plain(4)(s);
+            // Les en-têtes restent dans la moitié intacte : tout le reste concorde, seul le contenu trahit.
+            for uid in [2, 4] {
+                let message = s.folder("INBOX").messages.get_mut(&uid).unwrap();
+                message.body.extend(vec![b'x'; 2000]);
+            }
+            s.bad.insert(4, Bad::Zeroed);
+        })
+        .await;
+        lab.settle().await;
+        let original = lab.server.with(|s| {
+            // La première lecture de celui-ci s'était trompée sans octet nul, donc sans se trahir.
+            let message = s.folder("INBOX").messages.get_mut(&2).unwrap();
+            message.body.truncate(message.body.len() - 1000);
+            message.body.extend(vec![b'y'; 1000]);
+            // Celui-ci était bon : c'est maintenant que le serveur ne sait plus le rendre.
+            s.bad.insert(3, Bad::Refuse);
+            // Celui-là est abîmé à chaque lecture : les deux copies concordent, et l'original manque.
+            s.bad.insert(4, Bad::Zeroed);
+            s.folder("INBOX").messages[&2].body.clone()
+        });
+        assert_eq!(lab.enable(&months(90)).await.count, 3);
+        let run = lab.pass().await;
+        assert_eq!((run.failure.clone(), run.removed), (None, 1));
+        // Le 4 est archivé avec ses octets nuls : compté comme un échec, il ne sera jamais supprimé ainsi.
+        assert_eq!(kept(&run), [("content", 2), ("failed", 1)]);
+        assert_eq!(lab.uids("INBOX"), [2, 3, 4]);
+        assert_eq!(lab.flagged_deleted(), [0; 0]);
+        let still = lab.server.with(|s| s.folder("INBOX").messages[&2].clone());
+        assert_eq!((&still.body, still.flags.as_str()), (&original, "\\Seen"));
+
+        // Pas retéléchargés à chaque passage.
+        let reads = |lab: &Lab| lab.server.with(|s| s.body_fetches);
+        let before = reads(&lab);
+        lab.pass().await;
+        assert_eq!(reads(&lab), before);
+
+        // Le serveur rend autre chose que l'archive : quelqu'un l'apprend, et la synchronisation suivante
+        // garde aussi cette version-là, puis celle du 4, enfin saine.
+        let doubtful = |lab: &Lab| {
+            let alerts = lab.t().alerts(&lab.w.admin).unwrap();
+            let ours = alerts.iter().find(|a| a.kind == AlertKind::SizeMismatch);
+            ours.map(|a| a.count)
+        };
+        assert_eq!(doubtful(&lab), Some(2));
+        lab.server.with(|s| s.bad.clear());
+        lab.w.live(DAY);
+        lab.sync().await;
+        let archived = lab.w.contents().remove(&lab.archive).unwrap();
+        let whole = lab.server.with(|s| s.folder("INBOX").messages.clone());
+        assert_eq!(archived.len(), 6);
+        for uid in [2, 3, 4] {
+            assert!(
+                archived
+                    .iter()
+                    .any(|(_, hash)| *hash == BlobHash::of(&whole[&uid].body)),
+                "{uid}"
+            );
+        }
+        // Deux versions sous un numéro : ils restent. Le 3 n'en a qu'une.
+        lab.backup();
+        lab.w.live(DAY);
+        let run = lab.pass().await;
+        assert_eq!((run.removed, kept(&run)), (1, vec![("ambiguous", 2)]));
+        assert_eq!(lab.uids("INBOX"), [2, 4]);
+    });
+}
+
+/// Le serveur est revenu à une sauvegarde : un UID connu porte un autre message. Il ne part ni avant d'être
+/// archivé, ni après, puisque son numéro en désigne deux.
+#[test]
+fn a_reused_uid_is_never_deleted() {
+    block_on(async {
+        let lab = Lab::new(plain(4)).await;
+        lab.settle().await;
+        lab.server.with(|s| {
+            let folder = s.folder("INBOX");
+            folder.messages.retain(|uid, _| *uid <= 2);
+            folder.next = 3;
+            // Même date, même taille et même Message-ID que l'ancien 3 : seul le contenu diffère.
+            let twin = String::from_utf8(body(3))
+                .unwrap()
+                .replace("texte", "autre");
+            s.put("INBOX", twin, &ago(397), "\\Seen");
+            s.put("INBOX", body(9), &ago(200), "\\Seen");
+        });
+        lab.enable(&months(90)).await;
+        let run = lab.pass().await;
+        assert_eq!(run.removed, 2);
+        assert_eq!(lab.uids("INBOX"), [3, 4]);
+
+        // Archivés à la synchronisation suivante, à côté de ceux d'avant.
+        lab.w.clock.advance(1);
+        let ticket = lab.t().sync_now(&lab.w.admin, lab.archive).unwrap();
+        let done = ticket.wait().await.unwrap();
+        assert_eq!(done.failure.unwrap().kind, SyncFailureKind::Rewound);
+        lab.backup();
+        lab.w.live(DAY);
+        let run = lab.pass().await;
+        assert_eq!((run.removed, lab.uids("INBOX")), (0, vec![3, 4]));
+        // Le jumeau, que rien ne distinguait, est reconnu au contenu par le nettoyage lui-même.
+        lab.sync().await;
+        assert_eq!(lab.w.contents()[&lab.archive].len(), 6);
+    });
+}
+
 #[test]
 fn neither_fresh_nor_unsaved_messages_go() {
     block_on(async {
@@ -424,6 +654,54 @@ fn a_message_that_does_not_read_back_stays() {
             (0, CleanupFailureKind::Backup)
         );
         assert_eq!((lab.uids("INBOX"), lab.writes()), (vec![1], 1));
+    });
+}
+
+/// Une sauvegarde qu'une restauration refuserait ne prouve rien, même si chaque message s'y relit encore.
+#[test]
+fn a_backup_that_would_not_restore_proves_nothing() {
+    block_on(async {
+        for (file, reread_bytes) in [
+            ("meta.sqlite", u64::MAX),
+            ("control.sqlite", u64::MAX),
+            ("", 0),
+        ] {
+            let lab = Lab::with(plain(2), |c| {
+                c.cleanup.reread_bytes = reread_bytes;
+                c.cleanup.max_per_pass = 1;
+            })
+            .await;
+            lab.sync().await;
+            let snapshot = lab.backups.path().join("snapshots").join(lab.backup());
+            lab.w.live(DAY);
+            lab.enable(&months(90)).await;
+            let base = snapshot.join("tenants").join(lab.w.tenant.to_string());
+            let path = match file {
+                "control.sqlite" => snapshot.join(file),
+                _ => base.join("meta.sqlite"),
+            };
+            if file.is_empty() {
+                // Une grosse base se lit une fois ; tant que rien n'y bouge, le premier résultat vaut.
+                assert_eq!(lab.pass().await.removed, 1);
+            }
+            // Le dernier octet d'une page que la relecture d'un message ne regarde pas.
+            let mut bytes = fs::read(&path).unwrap();
+            let at = bytes.len() - 1;
+            bytes[at] ^= 0xff;
+            fs::write(&path, bytes).unwrap();
+            let left = lab.uids("INBOX");
+            let run = lab.pass().await;
+            assert_eq!(run.removed, 0, "{file}");
+            assert_eq!(run.failure.unwrap().kind, CleanupFailureKind::Backup);
+            fs::remove_file(&path).unwrap();
+            let run = lab.pass().await;
+            assert_eq!((run.removed, lab.uids("INBOX")), (0, left), "{file}");
+            // La suivante est bonne, même si elle signale l'autre.
+            lab.w.clock.advance(60);
+            let next = lab.w.engine.backup(&root(), lab.backups.path()).unwrap();
+            assert!(next.warnings.len() <= 1, "{:?}", next.warnings);
+            assert_eq!(lab.pass().await.removed, 1, "{file}");
+        }
     });
 }
 

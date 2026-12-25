@@ -14,10 +14,10 @@ use crate::{
 use arcmail_control::Access;
 use arcmail_core::{ArchiveId, FolderId, MessageId, TenantId};
 use arcmail_engine::{
-    CancelFlag, ExportReport, ExportRequest, ExportScope, ImportOptions, ImportReport,
+    CancelFlag, EngineError, ExportReport, ExportRequest, ExportScope, ImportOptions, ImportReport,
     TenantHandle, TransferFormat,
 };
-use arcmail_transfer::{Layout, Unescape, UnpackError, UnpackLimits, Unpacked};
+use arcmail_transfer::{ExportError, Layout, Unescape, UnpackError, UnpackLimits, Unpacked};
 use axum::{
     Extension, Json,
     body::Body,
@@ -29,14 +29,13 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
 use tokio::{io::AsyncWriteExt, task::AbortHandle, time::Instant};
 use tokio_util::io::ReaderStream;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
-use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 pub(super) fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -437,45 +436,6 @@ pub(crate) struct ExportTicket {
     failures: u64,
 }
 
-/// Un fichier dont la lecture échoue une fois `cancel` levé : un export mbox tient en un seul.
-struct Watched<'a>(File, &'a CancelFlag);
-
-impl Read for Watched<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.1.is_cancelled() {
-            return Err(io::Error::other("export annulé"));
-        }
-        self.0.read(buffer)
-    }
-}
-
-fn zip_tree(source: &Path, target: &Path, cancel: &CancelFlag) -> io::Result<()> {
-    let mut zip = ZipWriter::new(File::create_new(target)?);
-    let options = SimpleFileOptions::default()
-        .compression_method(CompressionMethod::Deflated)
-        .large_file(true);
-    let mut pending = vec![source.to_owned()];
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let name = path
-                .strip_prefix(source)
-                .ok()
-                .and_then(Path::to_str)
-                .ok_or_else(|| io::Error::other("nom de fichier d'export illisible"))?;
-            if entry.file_type()?.is_dir() {
-                zip.add_directory(name, options)?;
-                pending.push(path);
-                continue;
-            }
-            zip.start_file(name, options)?;
-            io::copy(&mut Watched(File::open(&path)?, cancel), &mut zip)?;
-        }
-    }
-    zip.finish()?.sync_all()
-}
-
 /// Exporte en zip, avec un manifeste d'empreintes. Un message illisible figure dans le manifeste
 /// et dans l'en-tête `X-Arcmail-Export-Failures` : à vérifier avant de se fier à l'export.
 /// Avec `ticket`, rend un jeton de téléchargement (201) au lieu du ZIP.
@@ -526,19 +486,14 @@ async fn export_messages(
     let cancel = watch.flag.clone();
     let prepared = app
         .tenant(auth.access.clone(), tenant, move |t, access| {
-            let target = work.path().join("export");
-            let report = t.export(access, &request, &target, &cancel)?;
-            if cancel.is_cancelled() {
-                return Err(ApiError::busy());
-            }
             let packed = work.path().join("export.zip");
-            zip_tree(&target, &packed, &cancel).map_err(|e| {
-                if cancel.is_cancelled() {
-                    ApiError::busy()
-                } else {
-                    write_error(e)
+            let report = match t.export_zip(access, &request, &packed, &cancel) {
+                _ if cancel.is_cancelled() => return Err(ApiError::busy()),
+                Err(EngineError::Export(ExportError::Io { source, .. })) => {
+                    return Err(write_error(source));
                 }
-            })?;
+                done => done?,
+            };
             // Le dossier est effacé en sortant ; le fichier ouvert reste lisible jusqu'à la fin.
             let file = File::open(&packed).map_err(ApiError::internal)?;
             let size = file.metadata().map_err(ApiError::internal)?.len();

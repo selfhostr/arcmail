@@ -1,4 +1,4 @@
-import { api, type Tenant, useMe } from '@arcmail/api';
+import { ApiError, api, type Tenant, useMe } from '@arcmail/api';
 import {
   Check,
   ConfirmDialog,
@@ -171,14 +171,27 @@ export function RestoreDialog({
   onRestored,
 }: Close & { tenant: Tenant; onRestored: () => void }) {
   const refresh = useRefresh();
+  const [accepted, setAccepted] = useState(false);
+  const [older, setOlder] = useState<string | null>(null);
+  const [snapshot, setSnapshot] = useState<string | null>(null);
   const restore = useMutation({
     mutationFn: () =>
-      api('post', '/api/v1/tenants/{tenant}/restore', { path: { tenant: tenant.id }, body: {} }),
+      api('post', '/api/v1/tenants/{tenant}/restore', {
+        path: { tenant: tenant.id },
+        body: { accept_damage: accepted, snapshot },
+      }),
+    // La dernière ne se lit pas : une autre, plus ancienne, ne se prend que si on la choisit.
+    onError: (e) => {
+      if (e instanceof ApiError && e.code === 'backup_unusable')
+        setOlder((e.details.other as string) ?? null);
+    },
     onSuccess: async () => {
       await refresh();
       onRestored();
     },
   });
+  // Proposé seulement après un refus : une sauvegarde saine n'a rien à accepter.
+  const refused = restore.error instanceof ApiError && restore.error.code === 'backup_failed';
   return (
     <FormDialog
       open
@@ -190,7 +203,14 @@ export function RestoreDialog({
       onSubmit={() => restore.mutate()}
       onClose={onClose}
     >
-      {null}
+      {older && (
+        <Check
+          label={s.restoreOlder(older)}
+          checked={snapshot !== null}
+          onChange={(on) => setSnapshot(on ? older : null)}
+        />
+      )}
+      {(refused || accepted) && <Check label={s.restoreDamaged} checked={accepted} onChange={setAccepted} />}
     </FormDialog>
   );
 }
@@ -210,10 +230,18 @@ export function ReportPanel({ tenant, onClose }: Close & { tenant: Tenant }) {
         <>
           <Row label={s.reportSnapshot}>{formatDate(r.created_at, stamp)}</Row>
           <Row label={s.reportRestored}>{formatDate(r.restored_at, stamp)}</Row>
+          {r.verdict && (
+            <Row label={s.reportVerdict}>
+              {r.verdict.outcome === 'faithful' ? s.reportWhole : s.reportIncomplete}
+            </Row>
+          )}
           <Row label={s.reportContent}>
             {s.messages(r.messages)}
             {r.damaged_message_count > 0 && `, ${s.reportDamaged(r.damaged_message_count)}`}
           </Row>
+          {r.verdict && r.verdict.reasons.length > 0 && (
+            <Lines title={s.reportLacks} lines={r.verdict.reasons} />
+          )}
           {r.warnings.length > 0 && <Lines title={s.reportWarnings} lines={r.warnings} />}
           {r.problems.length > 0 && <Lines title={s.reportProblems} lines={r.problems} />}
           {r.set_aside && <Lines title={s.reportAside} lines={[r.set_aside]} />}

@@ -118,6 +118,10 @@ enum Command {
     },
     /// Contrôles sans serveur.
     Doctor(DataDir),
+    /// Le jeton de première installation, quand le serveur en attend une.
+    SetupToken(DataDir),
+    /// Réussit si le serveur de cette machine répond sur ses deux ports (contrôle de santé).
+    Health(server::HealthArgs),
     /// Double authentification, sur la machine du serveur.
     TwoFactor {
         #[command(subcommand)]
@@ -265,6 +269,8 @@ enum Command {
 enum KeyCommand {
     /// Affiche la clé de secours.
     Export(DataDir),
+    /// Change la clé maître, serveur arrêté, et montre la nouvelle clé de secours une fois.
+    Rotate(server::RotateArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -300,10 +306,11 @@ struct SettingsArgs {
     /// Vide la liste des relais.
     #[arg(long)]
     no_trusted_proxy: bool,
-    /// Réseau (10.0.0.0/8) où un serveur IMAP peut se trouver (répétable, remplace la liste).
+    /// Réseau (10.0.0.0/8) où un serveur IMAP peut se trouver (répétable, remplace la liste). Sans liste,
+    /// les adresses publiques seulement ; pour les garder avec un serveur interne : `0.0.0.0/0`, `::/0`.
     #[arg(long = "imap-network", conflicts_with = "no_imap_networks")]
     imap_networks: Vec<String>,
-    /// Aucune restriction sur l'adresse des serveurs IMAP.
+    /// Vide la liste : adresses publiques seulement.
     #[arg(long)]
     no_imap_networks: bool,
     /// Double authentification obligatoire : `off`, `admins` ou `all`.
@@ -679,7 +686,12 @@ pub fn run(cli: Cli) -> Result {
         Command::Key {
             command: KeyCommand::Export(data),
         } => server::key_export(&data, global.json),
+        Command::Key {
+            command: KeyCommand::Rotate(args),
+        } => server::key_rotate(&args, global.json),
         Command::Doctor(data) => server::doctor(&data, global.json),
+        Command::SetupToken(data) => server::setup_token(&data),
+        Command::Health(args) => server::health(&args),
         Command::TwoFactor {
             command: TwoFactorCommand::Reset { login, data },
         } => server::reset_second_factor(&data, &login, global.json),

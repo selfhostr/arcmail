@@ -87,6 +87,8 @@ export const t = {
   previewUnavailable: 'Aperçu indisponible',
   previewFailed: 'Le fichier n’a pas pu être lu.',
   previewDamaged: 'Le contenu archivé est abîmé.',
+  previewScript: 'Ce PDF contient peut-être un script.',
+  previewAnyway: 'Afficher quand même',
   previewTooLarge: 'Fichier trop volumineux pour un aperçu.',
   openPdf: 'Ouvrir le PDF',
   previewNoPdf: 'Ce navigateur n’affiche pas les PDF.',

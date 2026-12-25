@@ -1,6 +1,8 @@
 mod access;
 mod keys;
+mod restored;
 mod sync;
+mod trail;
 mod two_factor;
 mod users;
 

@@ -20,6 +20,9 @@ type State = {
   installed: boolean;
   refused: Map<string, string>;
   rules: Map<string, string>;
+  /** Les essais : la sauvegarde s'est abîmée. */
+  damaged: boolean;
+  unusable: boolean;
   restored: Map<string, Schemas['TenantRestoreReport']>;
   abandoned: Schemas['AbandonedTenant'][];
 };
@@ -34,6 +37,8 @@ function state(): State {
     installed: mockScenario() !== 'fresh',
     refused: new Map(),
     rules: new Map(),
+    damaged: false,
+    unusable: false,
     restored: new Map(),
     abandoned: [],
   };
@@ -66,6 +71,15 @@ function state(): State {
   return s;
 }
 
+export function mockDamagedBackup() {
+  state().damaged = true;
+}
+
+/** La dernière sauvegarde ne se lit pas : il faut en nommer une autre. */
+export function mockUnusableBackup() {
+  state().unusable = true;
+}
+
 const view = (t: Tenant, readsAll: boolean): Tenant => ({
   ...t,
   // Comme le serveur : ni pour un client refusé, ni pour un utilisateur limité.
@@ -82,7 +96,7 @@ const statement = (name: string) =>
 const activeAdmins = () => mockData().users.filter((u) => u.instance_admin && !u.disabled);
 const lastAdmin = () => fail(409, 'last_admin', 'dernier administrateur');
 const tooShort = () =>
-  fail(422, 'invalid_value', 'valeur refusée : le mot de passe doit faire de 10 à 1024 caractères');
+  fail(422, 'invalid_value', 'valeur refusée : le mot de passe doit faire de 12 à 1024 caractères');
 const badName = () => fail(422, 'invalid_value', 'confirmer avec le nom exact du client');
 const RULES_PRINT = '9f2c4b7a1d3e5f60';
 
@@ -94,7 +108,7 @@ export const adminHandlers: RequestHandler[] = [
   http.post(`${API}/setup`, async ({ request }) => {
     const s = state();
     const { token, login, password } = (await request.json()) as Schemas['SetupRequest'];
-    if (password.length < 10) return tooShort();
+    if (password.length < 12) return tooShort();
     // Une instance installée n'a plus de jeton : le même refus qu'un jeton faux.
     if (s.installed || token !== SETUP_TOKEN) return fail(401, 'bad_credentials', 'identifiants refusés');
     s.installed = true;
@@ -193,10 +207,18 @@ export const adminHandlers: RequestHandler[] = [
     return json(done);
   }),
   route('get', `${API}/abandoned-tenants`, () => json(mockScenario() === 'empty' ? [] : state().abandoned)),
-  route('post', `${T}/restore`, (c) => {
+  route('post', `${T}/restore`, async (c) => {
     const s = state();
     if (c.tenant === REFUSED_LOST)
       return fail(409, 'backup_failed', 'aucune sauvegarde ne contient ce client');
+    const { accept_damage, snapshot } = await c.body<{ accept_damage?: boolean; snapshot?: string | null }>();
+    const older = '20261220T020000Z';
+    if (s.unusable && !snapshot)
+      return json(
+        { error: { code: 'backup_unusable', message: 'sauvegarde inutilisable', details: { other: older } } },
+        409,
+      );
+    if (s.damaged && !accept_damage) return fail(409, 'backup_failed', 'pack modifié');
     s.refused.delete(c.tenant);
     s.rules.set(c.tenant, "l'ancienne base ne disait plus ses gels ni sa rétention");
     const report = {
@@ -206,6 +228,14 @@ export const adminHandlers: RequestHandler[] = [
       created_at: iso(NOW - 31 * 3_600_000),
       messages: 1284,
       packs: 6,
+      verdict:
+        s.damaged || s.unusable
+          ? {
+              outcome: 'incomplete',
+              label: 'INCOMPLÈTE',
+              reasons: [`client ${c.tenant} : 1 dégât(s) accepté(s), 3 message(s) touché(s)`],
+            }
+          : { outcome: 'faithful', label: 'fidèle', reasons: [] },
       problems: [],
       damaged_message_count: 0,
       set_aside: `tenants/replaced/${c.tenant}-2026-12-22`,
@@ -241,7 +271,7 @@ export const adminHandlers: RequestHandler[] = [
     const u = mockData().users.find((x) => x.id === c.params.user);
     if (!u) return fail(404, 'not_found', 'introuvable');
     const patch = await c.body<{ password?: string; disabled?: boolean; instance_admin?: boolean }>();
-    if (patch.password !== undefined && patch.password.length < 10) return tooShort();
+    if (patch.password !== undefined && patch.password.length < 12) return tooShort();
     const leaves = patch.disabled === true || patch.instance_admin === false;
     if (leaves && u.instance_admin && !u.disabled && activeAdmins().length === 1) return lastAdmin();
     Object.assign(u, patch);

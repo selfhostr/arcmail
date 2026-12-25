@@ -142,10 +142,10 @@ fn while_backing_up() {
             matches!(result, Err(EngineError::Crashed)),
             "{point} {result:?}"
         );
-        // Tout ce qui est listé est complet et fidèle, à commencer par la précédente.
+        // Tout ce qui est listé est complet, à commencer par la précédente.
         let faithful = |name: &str| {
             let check = verify_backup(&root(), copies.path(), Some(name), source()).unwrap();
-            assert!(check.is_faithful(), "{point} {name} {check:?}");
+            assert!(is_sound(&check), "{point} {name} {check:?}");
         };
         let all = list_backups(&root(), copies.path()).unwrap();
         assert!(all.iter().any(|s| s.name == recent.snapshot), "{point}");

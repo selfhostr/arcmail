@@ -13,6 +13,7 @@ use crate::{
 };
 use arcmail_control::SecretSetting;
 use arcmail_core::BlobHash;
+use arcmail_imap::{IpNet, is_opened, is_public};
 use arcmail_journal::{ExportDirAnchor, Filter, Journal, Rfc3161Anchor, Transport};
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use jiff::tz::TimeZone;
@@ -24,10 +25,17 @@ use std::{
     },
     time::Duration,
 };
-use ureq::tls::{RootCerts, TlsConfig};
+use ureq::{
+    http::Uri,
+    tls::{RootCerts, TlsConfig},
+    unversioned::{
+        resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver},
+        transport::{DefaultConnector, NextTimeout},
+    },
+};
 use zeroize::Zeroizing;
 
-const TIMESTAMP: &str = "rfc3161";
+const TIMESTAMP: &str = arcmail_journal::RFC3161;
 const EXPORT: &str = "export";
 /// Un jeton fait quelques Kio, certificats compris.
 const MAX_RESPONSE: u64 = 1 << 20;
@@ -43,6 +51,8 @@ struct AnchorConfig {
     /// Empreinte seulement : de quoi voir un changement.
     password: Option<BlobHash>,
     export: Option<std::path::PathBuf>,
+    /// Réseaux internes que l'instance a ouverts.
+    networks: Vec<IpNet>,
 }
 
 #[derive(Default)]
@@ -65,13 +75,14 @@ type Password = Option<Zeroizing<String>>;
 
 fn read_config(shared: &Shared) -> Result<(AnchorConfig, Password)> {
     let settings = shared.maintenance.settings.load()?;
-    let url = shared.control.settings()?.timestamp_url;
+    let instance = shared.control.settings()?;
     let password = shared
         .control
         .secret_setting(SecretSetting::TimestampPassword)?
         .map(|s| Zeroizing::new(s.expose().to_owned()));
     let config = AnchorConfig {
-        url,
+        url: instance.timestamp_url,
+        networks: instance.imap_allowed_networks,
         user: settings.anchors.timestamp_user,
         password: password.as_ref().map(|p| BlobHash::of(p.as_bytes())),
         export: settings.anchors.export_dir,
@@ -109,7 +120,9 @@ pub(crate) fn anchors(shared: &Arc<Shared>, maintenance: &TenantMaintenance) -> 
         };
         if !config.url.is_empty() {
             let user = config.user.as_deref();
-            let transport = transport(&config.url, user, password, Arc::clone(&state.budget));
+            let networks = config.networks.clone();
+            let budget = Arc::clone(&state.budget);
+            let transport = transport(&config.url, user, password, networks, budget);
             journal = journal.with_anchor(Rfc3161Anchor::new(TIMESTAMP, transport))?;
         }
         if let Some(dir) = &config.export {
@@ -120,11 +133,44 @@ pub(crate) fn anchors(shared: &Arc<Shared>, maintenance: &TenantMaintenance) -> 
     })
 }
 
-/// Client HTTP borné : durée totale, taille de réponse, aucune redirection.
+const CLOSED: &str = "adresse non autorisée : l'ajouter dans Réglages, « Réseaux autorisés »";
+
+/// Ne rend que des adresses publiques, ou d'un réseau que l'instance a ouvert : celles-là mêmes qui
+/// seront jointes.
+#[derive(Debug)]
+struct Guarded {
+    networks: Vec<IpNet>,
+    names: DefaultResolver,
+}
+
+impl Resolver for Guarded {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let found = self.names.resolve(uri, config, timeout)?;
+        let mut open = self.empty();
+        for address in found.iter() {
+            if is_public(address.ip()) || is_opened(&self.networks, address.ip()) {
+                open.push(*address);
+            }
+        }
+        if open.is_empty() {
+            return Err(ureq::Error::Other(CLOSED.into()));
+        }
+        Ok(open)
+    }
+}
+
+/// Client HTTP borné : durée totale, taille de réponse, aucune redirection, aucune adresse interne que
+/// l'instance n'a pas ouverte.
 fn transport(
     url: &str,
     user: Option<&str>,
     password: Password,
+    networks: Vec<IpNet>,
     budget: Arc<AtomicU32>,
 ) -> Transport {
     // Déprécié faute d'échange post-quantique ; le même que pour IMAP, sans second fournisseur.
@@ -134,13 +180,17 @@ fn transport(
         .root_certs(RootCerts::PlatformVerifier)
         .unversioned_rustls_crypto_provider(provider)
         .build();
-    let agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .max_redirects(0)
         .user_agent("arcmail")
         .tls_config(tls)
-        .build()
-        .new_agent();
+        .build();
+    let names = Guarded {
+        networks,
+        names: DefaultResolver::default(),
+    };
+    let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), names);
     let url = url.to_owned();
     let authorization = user.map(|user| {
         let password = password.as_ref().map_or("", |p| p.as_str());
@@ -181,6 +231,7 @@ fn explain(e: &ureq::Error) -> String {
         ureq::Error::StatusCode(code) => format!("le service répond {code}"),
         ureq::Error::BadUri(_) => "adresse refusée".into(),
         ureq::Error::Timeout(_) => "le service ne répond pas".into(),
+        ureq::Error::Other(why) if why.to_string() == CLOSED => CLOSED.into(),
         other => format!("service injoignable : {other}"),
     }
 }
@@ -284,6 +335,26 @@ mod tests {
         [head.as_bytes(), body].concat()
     }
 
+    fn here() -> Vec<IpNet> {
+        vec!["127.0.0.0/8".parse().unwrap()]
+    }
+
+    /// Un service interne ne se joint que si l'instance l'a ouvert, sous quelque nom que ce soit.
+    #[test]
+    fn a_closed_address_is_never_contacted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for host in ["127.0.0.1", "localhost", "[::ffff:127.0.0.1]", "0.0.0.0"] {
+            for networks in [vec![], vec!["0.0.0.0/0".parse().unwrap()]] {
+                let url = format!("http://{host}:{port}/tsa");
+                let error = transport(&url, None, None, networks, budget(1))(b"question");
+                assert_eq!(error.unwrap_err(), CLOSED, "{host}");
+            }
+        }
+        assert!(listener.accept().is_err());
+    }
+
     fn budget(n: u32) -> Arc<AtomicU32> {
         Arc::new(AtomicU32::new(n))
     }
@@ -292,7 +363,7 @@ mod tests {
     fn the_query_is_posted_with_its_credentials() {
         let (url, server) = serve(reply("200 OK", b"jeton"));
         let password = Some(Zeroizing::new("secret".to_owned()));
-        let send = transport(&url, Some("moi"), password, budget(1));
+        let send = transport(&url, Some("moi"), password, here(), budget(1));
         assert_eq!(send(b"question").unwrap(), b"jeton");
         let seen = server.join().unwrap().to_ascii_lowercase();
         assert!(seen.starts_with("post /tsa "), "{seen}");
@@ -310,7 +381,7 @@ mod tests {
         ] {
             let (url, server) = serve(response);
             let left = budget(5);
-            let send = transport(&url, None, None, Arc::clone(&left));
+            let send = transport(&url, None, None, here(), Arc::clone(&left));
             let error = send(b"question").unwrap_err();
             assert!(!error.contains("127.0.0.1"), "{error}");
             assert_eq!(left.load(Ordering::SeqCst), 0);

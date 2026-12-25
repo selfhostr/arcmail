@@ -133,8 +133,13 @@ fn find(hits: &[Hit], clauses: &[Clause]) -> Vec<Found> {
 
 /// Correspondances utiles à l'extrait. La lecture s'arrête dès qu'une fenêtre réunit tous les
 /// mots cherchés : aucune suivante ne peut faire mieux, la première l'emporte à égalité.
-fn matches(text: &str, clauses: &[Clause], check_every: usize) -> Vec<Found> {
-    if !may_match(text, clauses) {
+fn matches(
+    text: &str,
+    clauses: &[Clause],
+    check_every: usize,
+    stop: &dyn Fn() -> bool,
+) -> Vec<Found> {
+    if stop() || !may_match(text, clauses) {
         return Vec::new();
     }
     let positive = |c: &&Clause| !c.negated && !c.terms.is_empty();
@@ -161,7 +166,13 @@ fn matches(text: &str, clauses: &[Clause], check_every: usize) -> Vec<Found> {
             break;
         }
         if limit.is_none() && t.offset_from >= check_at {
-            check_at = t.offset_from.saturating_add(check_every);
+            if stop() {
+                return Vec::new();
+            }
+            // De plus en plus loin : chaque essai relit tout ce qui précède.
+            check_at = t
+                .offset_from
+                .saturating_add(check_every.max(t.offset_from / 4));
             if hits.len() > checked {
                 checked = hits.len();
                 limit = window_end(&find(&hits, clauses), wanted);
@@ -241,13 +252,32 @@ fn clean(text: &str) -> String {
 
 /// Extrait d'environ 240 octets autour des mots de `query.text`. Sans correspondance : le début.
 pub fn snippet(text: &str, query: &Query) -> Vec<Segment> {
-    excerpt(text, query, CHECK_EVERY)
+    Excerpter::new(query).excerpt(text, &|| false)
 }
 
-fn excerpt(text: &str, query: &Query, check_every: usize) -> Vec<Segment> {
+/// Une recherche prête à donner ses extraits.
+#[derive(Debug)]
+pub struct Excerpter(Vec<Clause>);
+
+impl Excerpter {
+    pub fn new(query: &Query) -> Self {
+        Self(parse(&query.text).unwrap_or_default())
+    }
+
+    /// Comme [`snippet`]. Quand `stop` devient vrai, le texte n'est plus lu : aucun mot n'est surligné.
+    pub fn excerpt(&self, text: &str, stop: &dyn Fn() -> bool) -> Vec<Segment> {
+        excerpt(text, &self.0, CHECK_EVERY, stop)
+    }
+}
+
+fn excerpt(
+    text: &str,
+    clauses: &[Clause],
+    check_every: usize,
+    stop: &dyn Fn() -> bool,
+) -> Vec<Segment> {
     let text = truncate(text, MAX_SCANNED_BYTES);
-    let clauses = parse(&query.text).unwrap_or_default();
-    let found = matches(text, &clauses, check_every);
+    let found = matches(text, clauses, check_every, stop);
 
     let anchor = best_window(&found);
     let mut start = truncate(text, anchor.saturating_sub(LEAD_BYTES)).len();
@@ -303,6 +333,7 @@ fn excerpt(text: &str, query: &Query, check_every: usize) -> Vec<Segment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn query(text: &str) -> Query {
         let mut q = Query::new([]);
@@ -364,12 +395,34 @@ mod tests {
             }
             for q in QUERIES {
                 let q = query(q);
-                let whole = excerpt(&text, &q, usize::MAX);
+                let clauses = parse(&q.text).unwrap();
+                let read = |every| excerpt(&text, &clauses, every, &|| false);
+                let whole = read(usize::MAX);
                 for every in [1, 64, 700] {
-                    assert_eq!(excerpt(&text, &q, every), whole, "tour {round}, {}", q.text);
+                    assert_eq!(read(every), whole, "tour {round}, {}", q.text);
                 }
             }
         }
+    }
+
+    /// Un long texte fait d'un seul des mots cherchés : lu en temps linéaire, et plus du tout une fois
+    /// le délai passé.
+    #[test]
+    fn a_text_made_of_one_wanted_word_is_read_once() {
+        let text = "facture ".repeat(MAX_SCANNED_BYTES / 8);
+        let read = Cell::new(0);
+        let excerpter = Excerpter::new(&query("facture suisse"));
+        let found = excerpter.excerpt(&text, &|| {
+            read.set(read.get() + 1);
+            false
+        });
+        assert!(found.iter().any(|s| s.highlight));
+        assert!(read.get() < 25, "{}", read.get());
+        let late = excerpter.excerpt(&text, &|| {
+            read.set(read.get() + 1);
+            read.get() > 30
+        });
+        assert!(late.iter().all(|s| !s.highlight));
     }
 
     #[test]

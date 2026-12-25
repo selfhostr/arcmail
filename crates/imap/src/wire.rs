@@ -4,7 +4,7 @@
 //! d'un FETCH, réserve la mémoire annoncée par le serveur sans limite et journalise en `trace` le
 //! mot de passe comme les mails reçus.
 
-use crate::{CancelToken, ImapError, cleanup::WritePermit};
+use crate::{CancelToken, ImapError, MinRate, cleanup::WritePermit};
 use async_imap::imap_proto::Response;
 use bytes::BytesMut;
 use std::{
@@ -16,10 +16,12 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-const MAX_LINE: usize = 16 * 1024 * 1024;
 const MAX_DEPTH: u32 = 32;
 const MAX_RESPONSES: u32 = 2_000_000;
 const READ_CHUNK: usize = 64 * 1024;
+/// Commandes envoyées d'un coup. Assez peu pour que leurs lignes tiennent dans les tampons du réseau :
+/// un serveur qui n'écoute plus tant qu'il répond ne nous bloque pas.
+const PIPELINE: usize = 20;
 
 pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
@@ -31,6 +33,8 @@ pub(crate) enum WireError {
     Io(String),
     #[error("le serveur ne répond plus")]
     Timeout,
+    #[error("le serveur répond au compte-gouttes")]
+    Slow,
     #[error("connexion fermée par le serveur")]
     Closed,
     #[error("le serveur met fin à la session : {0}")]
@@ -43,11 +47,49 @@ pub(crate) enum WireError {
     Cancelled,
 }
 
+impl WireError {
+    /// Le serveur est là, mais trop lent pour qu'insister ait un sens.
+    pub fn is_slowness(&self) -> bool {
+        matches!(self, Self::Timeout | Self::Slow)
+    }
+}
+
+/// Le débit d'une réponse commencée. Un serveur qui envoie un octet de temps en temps n'est jamais
+/// silencieux : sans cela, il garderait sa connexion et sa place des heures.
+struct Pace {
+    since: Instant,
+    bytes: u64,
+}
+
+impl Pace {
+    fn start() -> Self {
+        Self {
+            since: Instant::now(),
+            bytes: 0,
+        }
+    }
+
+    /// Jugé à la fin de chaque fenêtre, pour qu'un bon départ n'excuse pas la suite.
+    fn received(&mut self, bytes: usize, rate: MinRate) -> Result<(), WireError> {
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        if self.since.elapsed() < rate.window {
+            return Ok(());
+        }
+        if self.bytes < rate.bytes {
+            return Err(WireError::Slow);
+        }
+        *self = Self::start();
+        Ok(())
+    }
+}
+
 impl From<WireError> for ImapError {
     fn from(e: WireError) -> Self {
         match e {
             WireError::Cancelled => ImapError::Cancelled,
-            WireError::Io(_) | WireError::Timeout | WireError::Closed => {
+            WireError::Io(_) | WireError::Timeout | WireError::Slow | WireError::Closed => {
                 ImapError::Connect(e.to_string())
             }
             _ => ImapError::Server(e.to_string()),
@@ -69,6 +111,43 @@ pub(crate) struct Completion {
     pub text: String,
 }
 
+/// Ce qu'une commande peut rapporter. Se pose avant elle, et vaut pour elle seule. Une ligne coûte en
+/// mémoire bien plus que sa longueur une fois découpée (douze fois pour des drapeaux d'une lettre).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub line: usize,
+    pub literal: u64,
+    /// Toutes les réponses d'une commande.
+    pub answer: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            line: 1024 * 1024,
+            literal: 1024 * 1024,
+            answer: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl Limits {
+    /// Une recherche rend tous ses UID sur une ligne : deux millions tiennent dans celle-ci.
+    pub fn search() -> Self {
+        Self {
+            line: 16 * 1024 * 1024,
+            ..Self::default()
+        }
+    }
+
+    pub fn up_to(answer: u64) -> Self {
+        Self {
+            answer,
+            ..Self::default()
+        }
+    }
+}
+
 pub(crate) enum Arg<'a> {
     /// Envoyé tel quel.
     Raw(&'a str),
@@ -82,7 +161,10 @@ pub(crate) struct Wire {
     tag: u64,
     pub io_timeout: Duration,
     pub command_timeout: Duration,
-    pub max_literal: u64,
+    pub min_rate: MinRate,
+    pub limits: Limits,
+    /// Octets déjà reçus en réponse à la commande en cours.
+    answered: u64,
     /// UTF8=ACCEPT activé : les octets non ASCII sont permis entre guillemets.
     pub utf8: bool,
     cancel: CancelToken,
@@ -97,7 +179,9 @@ impl Wire {
             tag: 0,
             io_timeout: Duration::from_secs(120),
             command_timeout: Duration::from_secs(1800),
-            max_literal: 1024 * 1024,
+            min_rate: MinRate::default(),
+            limits: Limits::default(),
+            answered: 0,
             utf8: false,
             cancel,
             secrets,
@@ -115,19 +199,20 @@ impl Wire {
 
     /// Texte du serveur rendu affichable : sans secret, sans caractère de contrôle, court.
     pub fn sanitize(&self, text: &[u8]) -> String {
-        let mut text = String::from_utf8_lossy(text).into_owned();
-        for secret in self.secrets.iter().filter(|s| !s.is_empty()) {
-            text = text.replace(secret.as_str(), "***");
+        // D'abord les caractères de contrôle : glissés dans un secret, ils le cacheraient au remplacement.
+        let visible = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+        let mut text = visible(&String::from_utf8_lossy(text));
+        for secret in self.secrets.iter().map(|s| visible(s)) {
+            if !secret.is_empty() {
+                text = text.replace(&secret, "***");
+            }
         }
-        text.chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect::<String>()
-            .trim()
-            .to_owned()
+        let short: String = text.chars().take(200).collect();
+        short.trim().to_owned()
     }
 
-    async fn fill(&mut self, deadline: Instant) -> Result<(), WireError> {
+    /// Rend le nombre d'octets reçus, jamais nul.
+    async fn fill(&mut self, deadline: Instant) -> Result<usize, WireError> {
         if Instant::now() >= deadline {
             return Err(WireError::Timeout);
         }
@@ -140,7 +225,7 @@ impl Wire {
                 Err(_) => Err(WireError::Timeout),
                 Ok(Err(e)) => Err(WireError::Io(e.kind().to_string())),
                 Ok(Ok(0)) => Err(WireError::Closed),
-                Ok(Ok(_)) => Ok(()),
+                Ok(Ok(n)) => Ok(n),
             },
         }
     }
@@ -164,25 +249,33 @@ impl Wire {
 
     /// Une réponse complète, littéraux compris. Toute longueur est vérifiée avant de réserver.
     pub async fn read_frame(&mut self, deadline: Instant) -> Result<BytesMut, WireError> {
-        let max_frame = self.max_literal.saturating_add(4 * 1024 * 1024);
+        let limits = self.limits;
+        let max_frame = limits.literal.saturating_add(4 * 1024 * 1024);
         let mut line_start = 0;
         let mut search = 0;
         let mut depth = 0u32;
         let mut status_line = false;
+        // Entre deux réponses, seul le silence compte : le serveur cherche peut-être.
+        let mut pace = (!self.buf.is_empty()).then(Pace::start);
+        let rate = self.min_rate;
         loop {
             let found = self.buf[search..]
                 .windows(2)
                 .position(|w| w == b"\r\n")
                 .map(|p| p + search);
             let Some(end) = found else {
-                if self.buf.len() - line_start > MAX_LINE {
+                if self.buf.len() - line_start > limits.line {
                     return Err(WireError::Protocol("ligne trop longue"));
                 }
                 search = self.buf.len().saturating_sub(1).max(line_start);
-                self.fill(deadline).await?;
+                let read = self.fill(deadline).await?;
+                pace.get_or_insert_with(Pace::start).received(read, rate)?;
                 continue;
             };
             let line = &self.buf[line_start..end];
+            if line.len() > limits.line {
+                return Err(WireError::Protocol("ligne trop longue"));
+            }
             if line_start == 0 {
                 status_line = is_status_line(line);
             }
@@ -197,7 +290,7 @@ impl Wire {
                 let frame = self.buf.split_to(end + 2);
                 return Ok(frame);
             };
-            if length > self.max_literal {
+            if length > limits.literal {
                 return Err(WireError::TooLarge(length));
             }
             let start = end + 2;
@@ -209,7 +302,8 @@ impl Wire {
             let total = usize::try_from(total).map_err(|_| WireError::TooLarge(length))?;
             self.buf.reserve(total.saturating_sub(self.buf.len()));
             while self.buf.len() < total {
-                self.fill(deadline).await?;
+                let read = self.fill(deadline).await?;
+                pace.get_or_insert_with(Pace::start).received(read, rate)?;
             }
             line_start = total;
             search = total;
@@ -233,6 +327,61 @@ impl Wire {
         self.exchange(args, on).await
     }
 
+    /// Plusieurs commandes de lecture d'affilée, sans attendre une réponse avant d'envoyer la
+    /// suivante : un aller-retour par groupe au lieu d'un par commande. `on` reçoit le rang de la
+    /// commande en cours. Une commande dont un nom demande un littéral part seule. Les limites sont
+    /// celles d'une commande ordinaire, pour chacune.
+    pub async fn batch(
+        &mut self,
+        commands: &[Vec<Arg<'_>>],
+        mut on: impl FnMut(usize, &[u8]) -> Result<(), WireError> + Send,
+    ) -> Result<Vec<Completion>, WireError> {
+        if !commands.iter().all(|args| only_reads(args)) {
+            return Err(WireError::Protocol("commande d'écriture refusée"));
+        }
+        let mut done = Vec::with_capacity(commands.len());
+        while done.len() < commands.len() {
+            let start = done.len();
+            let utf8 = self.utf8;
+            let simple = |a: &Arg<'_>| match a {
+                Arg::Raw(_) => true,
+                Arg::Str(s) => quotable(s, utf8),
+            };
+            let group = commands[start..]
+                .iter()
+                .take(PIPELINE)
+                .take_while(|args| args.iter().all(simple))
+                .count();
+            if group == 0 {
+                done.push(self.exchange(&commands[start], |f| on(start, f)).await?);
+                continue;
+            }
+            let first = self.tag + 1;
+            let mut lines = Vec::new();
+            for args in &commands[start..start + group] {
+                self.tag += 1;
+                lines.extend_from_slice(format!("a{}", self.tag).as_bytes());
+                for arg in args {
+                    lines.push(b' ');
+                    match arg {
+                        Arg::Raw(raw) => lines.extend_from_slice(raw.as_bytes()),
+                        Arg::Str(s) => quote(&mut lines, s),
+                    }
+                }
+                lines.extend_from_slice(b"\r\n");
+            }
+            self.send(&lines).await?;
+            for (at, tag) in (start..start + group).zip(first..) {
+                self.answered = 0;
+                let (deadline, tag) = (self.deadline(), format!("a{tag}"));
+                let mut heard = |f: &[u8]| on(at, f);
+                let end = self.wait(&tag, deadline, &mut heard).await?;
+                done.push(end.ok_or(WireError::Protocol("demande de suite inattendue"))?);
+            }
+        }
+        Ok(done)
+    }
+
     /// Une commande qui change la boîte. Seul `cleanup` peut fournir le droit de l'envoyer.
     pub async fn write_command(
         &mut self,
@@ -249,6 +398,7 @@ impl Wire {
         mut on: impl FnMut(&[u8]) -> Result<(), WireError> + Send,
     ) -> Result<Completion, WireError> {
         self.tag += 1;
+        self.answered = 0;
         let tag = format!("a{}", self.tag);
         let deadline = self.deadline();
         let mut line = tag.clone().into_bytes();
@@ -256,20 +406,12 @@ impl Wire {
             line.push(b' ');
             match arg {
                 Arg::Raw(raw) => line.extend_from_slice(raw.as_bytes()),
-                Arg::Str(s) if self.quotable(s) => {
-                    line.push(b'"');
-                    for b in s.bytes() {
-                        if b == b'"' || b == b'\\' {
-                            line.push(b'\\');
-                        }
-                        line.push(b);
-                    }
-                    line.push(b'"');
-                }
+                Arg::Str(s) if quotable(s, self.utf8) => quote(&mut line, s),
                 Arg::Str(s) => {
                     line.extend_from_slice(format!("{{{}}}\r\n", s.len()).as_bytes());
                     self.send(&line).await?;
                     if let Some(done) = self.wait(&tag, deadline, &mut on).await? {
+                        self.limits = Limits::default();
                         return Ok(done);
                     }
                     line.clear();
@@ -279,7 +421,10 @@ impl Wire {
         }
         line.extend_from_slice(b"\r\n");
         self.send(&line).await?;
-        match self.wait(&tag, deadline, &mut on).await? {
+        let end = self.wait(&tag, deadline, &mut on).await?;
+        // Une erreur rend la connexion inutilisable : ses limites n'importent plus.
+        self.limits = Limits::default();
+        match end {
             Some(done) => Ok(done),
             None => Err(WireError::Protocol("demande de suite inattendue")),
         }
@@ -307,11 +452,6 @@ impl Wire {
         }
     }
 
-    fn quotable(&self, s: &str) -> bool {
-        s.bytes()
-            .all(|b| !matches!(b, 0 | b'\r' | b'\n') && (self.utf8 || b.is_ascii()))
-    }
-
     /// `None` : le serveur demande la suite. `Some` : la commande est terminée.
     async fn wait(
         &mut self,
@@ -328,6 +468,11 @@ impl Wire {
                 }
                 Err(e) => return Err(e),
             };
+            let length = u64::try_from(frame.len()).unwrap_or(u64::MAX);
+            self.answered = self.answered.saturating_add(length);
+            if self.answered > self.limits.answer {
+                return Err(WireError::Protocol("réponse démesurée"));
+            }
             if frame.starts_with(b"+") {
                 return Ok(None);
             }
@@ -366,14 +511,34 @@ impl Wire {
     }
 }
 
+fn quotable(s: &str, utf8: bool) -> bool {
+    s.bytes()
+        .all(|b| !matches!(b, 0 | b'\r' | b'\n') && (utf8 || b.is_ascii()))
+}
+
+/// Une chaîne entre guillemets. À n'appeler que si elle s'y prête : voir [`quotable`].
+fn quote(line: &mut Vec<u8>, s: &str) {
+    line.push(b'"');
+    for b in s.bytes() {
+        if b == b'"' || b == b'\\' {
+            line.push(b'\\');
+        }
+        line.push(b);
+    }
+    line.push(b'"');
+}
+
 /// Une liste de ce qui est permis, pas de ce qui est interdit. `BODY[` sans PEEK marque comme lu.
 fn only_reads(args: &[Arg<'_>]) -> bool {
-    const READS: [&str; 9] = [
+    const READS: [&str; 12] = [
         "CAPABILITY",
         "STARTTLS",
         "LOGIN",
         "ENABLE UTF8=ACCEPT",
+        "NAMESPACE",
+        "MYRIGHTS",
         "LIST ",
+        "STATUS",
         "EXAMINE",
         "UID SEARCH ",
         "UID FETCH ",
@@ -451,6 +616,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_secret_stays_hidden_however_it_is_cut() {
+        let (stream, _other) = tokio::io::duplex(1);
+        let secrets = vec!["s3cr3t".to_owned(), "tab\tulé".to_owned(), "\t".to_owned()];
+        let wire = Wire::new(Box::new(stream), CancelToken::new(), secrets);
+        for said in [
+            "refusé s3cr3t",
+            "refusé s\u{1}3cr\r3t",
+            "refusé tab\tulé",
+            "refusé tabulé",
+        ] {
+            assert_eq!(wire.sanitize(said.as_bytes()), "refusé ***", "{said:?}");
+        }
+    }
+
+    #[test]
     fn a_reading_connection_refuses_to_write() {
         for allowed in [
             "CAPABILITY",
@@ -458,6 +638,9 @@ mod tests {
             "EXAMINE",
             "UID SEARCH UID 1:*",
             "UID FETCH 1 (UID BODY.PEEK[])",
+            "NAMESPACE",
+            "MYRIGHTS",
+            "STATUS",
             "LOGOUT",
         ] {
             assert!(only_reads(&[Arg::Raw(allowed)]), "{allowed}");
@@ -477,6 +660,8 @@ mod tests {
             "UID FETCH 1 (BODY[])",
             "UID SEARCH 1\r\na1 EXPUNGE",
             "EXAMINER",
+            "SETACL",
+            "MYRIGHTSX",
         ] {
             assert!(!only_reads(&[Arg::Raw(refused)]), "{refused}");
         }

@@ -219,7 +219,10 @@ fn copies_of_a_tenant_expire_again_after_it_comes_back() {
     let first = next_backup(&w, copies.path(), 0);
     let w = hide(w);
     // Une rotation entre-temps : la copie réduite s'ouvre toujours avec la clé de son époque.
-    w.engine.control().rotate_master_key(&root()).unwrap();
+    w.engine
+        .control()
+        .rotate_master_key(&root(), |_| {})
+        .unwrap();
     let packs = shared_packs(copies.path(), w.tenant);
     for days in [6, 6] {
         next_backup(&w, copies.path(), days);
@@ -368,7 +371,10 @@ fn restore(
     earlier_copies: bool,
 ) -> (Arc<TempDir>, RestoreReport) {
     let target = Arc::new(on_disk());
-    let options = RestoreOptions { earlier_copies };
+    let options = RestoreOptions {
+        earlier_copies,
+        ..Default::default()
+    };
     let report = restore_backup_with(
         &root(),
         copies,
@@ -396,7 +402,7 @@ fn restoring_an_incomplete_backup_says_what_is_missing() {
     // Sans rien demander : l'autre revient, celui-ci est nommé et refusé, jamais recréé vide.
     let target = Arc::new(on_disk());
     let plain = restore_backup(&root(), copies.path(), None, target.path(), source(&key)).unwrap();
-    assert!(!plain.check.is_faithful() && plain.earlier.is_empty());
+    assert!(!plain.check.is_faithful() && plain.check.earlier.is_empty());
     assert_eq!(plain.check.missing[0].tenant, w.tenant);
     let last = plain.check.missing[0].last_copy.as_ref();
     assert_eq!(last, Some(&second.snapshot));
@@ -408,10 +414,11 @@ fn restoring_an_incomplete_backup_says_what_is_missing() {
 
     // Sur demande : sa dernière bonne copie.
     let (target, report) = restore(copies.path(), None, &key, true);
-    assert!(report.check.is_faithful(), "{report:?}");
+    // Son courrier d'après manque : jamais « fidèle ».
+    assert!(!report.check.is_faithful(), "{report:?}");
     assert_eq!(report.check.tenants.len(), 2);
-    let [earlier] = &report.earlier[..] else {
-        panic!("{:?}", report.earlier);
+    let [earlier] = &report.check.earlier[..] else {
+        panic!("{:?}", report.check.earlier);
     };
     assert_eq!(
         (earlier.tenant, &earlier.snapshot),
@@ -430,15 +437,15 @@ fn restoring_an_incomplete_backup_says_what_is_missing() {
     let half = |p: &Path| usize::try_from(fs::metadata(p).unwrap().len() / 2).unwrap();
     flip(&meta(&second), half(&meta(&second)));
     let (target, report) = restore(copies.path(), None, &key, true);
-    assert_eq!(report.earlier[0].snapshot, first.snapshot);
-    assert_eq!(report.earlier[0].passed_over.len(), 1);
-    assert!(report.earlier[0].passed_over[0].contains(&second.snapshot));
+    assert_eq!(report.check.earlier[0].snapshot, first.snapshot);
+    assert_eq!(report.check.earlier[0].passed_over.len(), 1);
+    assert!(report.check.earlier[0].passed_over[0].contains(&second.snapshot));
     assert_eq!(reopen_restored(target, &key, &w).contents(), old);
 
     // Plus aucune : le client reste absent, les autres sont là.
     flip(&meta(&first), half(&meta(&first)));
     let (target, report) = restore(copies.path(), None, &key, true);
-    assert!(report.earlier.is_empty());
+    assert!(report.check.earlier.is_empty());
     let reason = &report.check.missing[0].reason;
     assert!(reason.contains(&first.snapshot) && reason.contains(&second.snapshot));
     let restored = reopen_restored(target, &key, &w);
@@ -480,7 +487,10 @@ fn one_tenant_comes_back_from_a_backup_and_nothing_else_moves() {
                 .restore_tenant(&root(), w.tenant, copies.path(), None)
         };
         // La sauvegarde date d'avant la rotation : la clé d'aujourd'hui suffit.
-        w.engine.control().rotate_master_key(&root()).unwrap();
+        w.engine
+            .control()
+            .rotate_master_key(&root(), |_| {})
+            .unwrap();
         let open = restore(&w);
         assert!(matches!(open, Err(EngineError::Conflict(_))), "{open:?}");
         assert!(!replaced(&w).exists());
@@ -685,7 +695,7 @@ fn a_new_account_never_takes_the_number_of_a_lost_one() {
     let incomplete = next_backup(&w, copies.path(), 1);
     let name = Some(incomplete.snapshot.as_str());
     let (target, report) = restore(copies.path(), name, &key, true);
-    assert_eq!(report.earlier.len(), 1);
+    assert_eq!(report.check.earlier.len(), 1);
     w.engine
         .restore_tenant(&root(), w.tenant, copies.path(), None)
         .unwrap();
@@ -1170,7 +1180,7 @@ fn an_earlier_copy_keeps_the_rules_of_the_one_passed_over() {
     let tenant = second.path.join("tenants").join(w.tenant.to_string());
     flip(&tenant.join("journal/2026-12.jsonl"), 20);
     let (target, report) = restore(copies.path(), None, &key, true);
-    assert_eq!(report.earlier[0].snapshot, first.snapshot);
+    assert_eq!(report.check.earlier[0].snapshot, first.snapshot);
     let restored = reopen_restored(target, &key, &w);
     assert!(
         restored
@@ -1290,4 +1300,44 @@ fn rules_read_in_part_are_kept_and_still_to_be_confirmed() {
         w.t().confirm_rules(&root()).unwrap();
         w.t().deletion_check(&w.admin, w.archive).unwrap();
     }
+}
+
+/// Quelqu'un qui n'a que le dossier y pose une sauvegarde « plus récente », sans sceau : elle ne fait pas
+/// oublier le gel de la vraie.
+#[test]
+fn an_unsealed_newer_backup_never_makes_a_hold_forgotten() {
+    let w = filled();
+    let key = paper_key(&w);
+    let copies = on_disk();
+    let first = w.engine.backup(&root(), copies.path()).unwrap();
+    w.clock.advance(60);
+    let target = HoldTarget::Archive(w.archive);
+    w.t().add_hold(&w.admin, target, "litige").unwrap();
+    let second = w.engine.backup(&root(), copies.path()).unwrap();
+    // La fausse : la première, sans gel, renommée et numérotée après la vraie.
+    let name = "29990101T000000Z";
+    let fake = copies.path().join("snapshots").join(name);
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .args([&first.path, &fake])
+        .status();
+    assert!(copied.unwrap().success());
+    let manifest = fs::read_to_string(fake.join("manifest.json")).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    manifest["snapshot"] = name.into();
+    manifest["number"] = 99.into();
+    fs::write(fake.join("manifest.json"), manifest.to_string()).unwrap();
+
+    let into = Arc::new(on_disk());
+    let from = Some(first.snapshot.as_str());
+    let report = restore_backup(&root(), copies.path(), from, into.path(), source(&key)).unwrap();
+    let back = reopen_restored(into, &key, &w);
+    let holds = back.t().holds(&back.admin).unwrap();
+    assert_eq!(
+        holds.len(),
+        1,
+        "{:?} {}",
+        report.check.warnings,
+        second.snapshot
+    );
 }

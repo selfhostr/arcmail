@@ -14,14 +14,25 @@ use arcmail_core::{
     AccountId, Address, ArchiveId, BlobHash, FolderId, MessageId, MessageInfo, PartInfo, Timestamp,
 };
 use arcmail_journal::AccessKind;
-use arcmail_meta::{Cursor, InstanceView, MessageDetail, MessageSummary, Page, Scope};
+use arcmail_meta::{
+    Cursor, InstanceView, MAX_PAGE_BYTES, MessageDetail, MessageSummary, Page, Scope, json_len,
+    listed_addresses, listed_text,
+};
 use arcmail_mime::JoinError;
-use arcmail_search::{AttachmentKind, Hit, Query, SearchError, Segment, Sort, snippet};
+use arcmail_search::{
+    AttachmentKind, Excerpter, Hit, MAX_ATTACHMENTS, Query, SearchError, Segment, Sort,
+};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
+};
 
 /// Au-delà, le corps n'est pas relu pour un simple extrait de résultat.
 const MAX_SNIPPET_MESSAGE: u64 = 25 << 20;
+/// Texte de pièces jointes lu pour les extraits d'une recherche, en tout.
+const MAX_EXCERPT_TEXT: usize = 128 << 20;
 
 /// Ce qu'on liste. Un dossier se donne avec son archive : les droits portent sur elle.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +60,16 @@ pub struct MessageView {
     /// `body_text` est vide : voir [`TenantHandle::body_text`].
     pub info: MessageInfo,
     pub instances: Vec<InstanceView>,
+}
+
+/// Voir [`TenantHandle::read_cost`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadCost {
+    pub raw_size: u64,
+    /// Pièces et messages joints, chacun décrit dans la fiche.
+    pub parts: u64,
+    /// Des parties désignées par `Content-ID`, que la page d'un mail reprend dans son texte.
+    pub embeds: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +172,7 @@ pub struct SearchHit {
     pub message: MessageId,
     pub date: Timestamp,
     pub score: f32,
+    /// Coupé comme dans les listes, `from` et `to` aussi.
     pub subject: String,
     pub from: Vec<Address>,
     pub to: Vec<Address>,
@@ -165,6 +187,7 @@ pub struct SearchHit {
 pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     pub total: u64,
+    /// La suite. Des résultats démesurés peuvent rendre une page plus courte que demandé.
     pub next: Option<arcmail_search::Cursor>,
     /// Faux tant que des messages ou des pièces jointes attendent d'être indexés : des résultats
     /// peuvent manquer, et l'interface doit le dire.
@@ -172,6 +195,43 @@ pub struct SearchPage {
 }
 
 pub(crate) type Readable = HashMap<ArchiveId, AccountId>;
+
+/// Ce qu'une recherche peut encore dépenser en extraits. Un mot cherché peut n'être que dans l'objet :
+/// tout le texte des pièces serait lu pour rien, et l'expéditeur choisit combien il y en a.
+struct Excerpts {
+    excerpter: Excerpter,
+    until: Instant,
+    text_left: AtomicUsize,
+}
+
+impl Excerpts {
+    fn late(&self) -> bool {
+        Instant::now() >= self.until
+    }
+
+    /// L'extrait, s'il montre un mot cherché.
+    fn matching(&self, text: &str, source: SnippetSource) -> Option<Snippet> {
+        let segments = self.excerpter.excerpt(text, &|| self.late());
+        let found = segments.iter().any(|s| s.highlight);
+        found.then_some(Snippet { source, segments })
+    }
+}
+
+/// Ce que pèse un résultat en JSON, à peu près.
+fn weight(hit: &SearchHit) -> usize {
+    let addresses = hit.from.iter().chain(&hit.to);
+    let names = addresses.flat_map(|a| [a.name.as_deref().unwrap_or_default(), &a.address]);
+    let segments = hit.snippet.iter().flat_map(|s| &s.segments);
+    let texts = names
+        .chain(segments.map(|s| s.text.as_str()))
+        .chain([hit.subject.as_str()]);
+    let flags = hit.instances.iter().flat_map(|i| &i.flags);
+    400 + 300 * hit.instances.len()
+        + texts
+            .chain(flags.map(String::as_str))
+            .map(|t| 30 + json_len(t))
+            .sum::<usize>()
+}
 
 impl Tenant {
     /// Archives visibles que l'appelant peut lire.
@@ -199,14 +259,32 @@ impl Tenant {
     /// Octets exacts du message, vérifiés contre l'empreinte en base : une recette intacte mais
     /// d'un autre message ne passe pas.
     pub(crate) fn restore(&self, detail: &MessageDetail) -> Result<Vec<u8>> {
-        let fetch = |hash: &BlobHash| self.packs.read(&self.meta, hash);
-        let joined = match fetch(&detail.recipe_hash) {
-            Ok(recipe) => arcmail_mime::join(&recipe, fetch),
+        self.rebuild(detail, |recipe| {
+            let raw = arcmail_mime::join(recipe, |hash| self.packs.read(&self.meta, hash))?;
+            // L'empreinte annoncée par la recette est déjà comparée à celle de la base.
+            Ok(raw)
+        })
+    }
+
+    /// Lit la recette et en tire `f`. Une recette qui annonce un autre message que la base, par sa
+    /// taille ou son empreinte, est refusée avant la moindre reconstruction : la mémoire réservée
+    /// d'après la base borne donc ce qui est reconstruit.
+    pub(crate) fn rebuild<T>(
+        &self,
+        detail: &MessageDetail,
+        f: impl FnOnce(&[u8]) -> Result<T, JoinError<ReadError>>,
+    ) -> Result<T> {
+        let other = JoinError::Malformed("reconstruit un autre message");
+        let done = match self.packs.read(&self.meta, &detail.recipe_hash) {
+            Ok(recipe) => match arcmail_mime::announced(&recipe) {
+                Some(found) if found != (detail.raw_size, detail.raw_hash) => Err(other),
+                // Illisible : `f` dira pourquoi.
+                _ => f(&recipe),
+            },
             Err(e) => Err(JoinError::Fetch(e)),
         };
-        let problem = match joined {
-            Ok(raw) if BlobHash::of(&raw) == detail.raw_hash => return Ok(raw),
-            Ok(_) => "reconstruit un autre message".to_owned(),
+        let problem = match done {
+            Ok(value) => return Ok(value),
             Err(JoinError::Fetch(ReadError::Engine(e))) => return Err(e),
             Err(JoinError::Fetch(ReadError::Damaged(detail))) => detail,
             Err(JoinError::Fetch(ReadError::Gone)) => {
@@ -234,7 +312,16 @@ impl Tenant {
         part: &PartInfo,
     ) -> Result<Vec<u8>, ReadError> {
         if detail.blobs.contains(&part.hash) {
-            return self.packs.read(&self.meta, &part.hash);
+            let data = self.packs.read(&self.meta, &part.hash)?;
+            // Une pièce ne dépasse pas son message : sinon la base ment sur sa taille, et la
+            // mémoire réservée pour la réponse ne la couvrirait pas.
+            if data.len() as u64 > detail.raw_size {
+                return Err(ReadError::Damaged(format!(
+                    "message {} : pièce plus grande que lui",
+                    detail.id
+                )));
+            }
+            return Ok(data);
         }
         let raw = self.restore(detail).map_err(|e| match e {
             EngineError::NotFound => ReadError::Gone,
@@ -302,9 +389,13 @@ impl Tenant {
         &self,
         hit: &Hit,
         request: &SearchRequest,
-        query: &Query,
+        excerpts: &Excerpts,
         readable: &Readable,
     ) -> Result<Option<SearchHit>> {
+        let Some(cost) = self.meta.message_weight(hit.message_id)? else {
+            return Ok(None);
+        };
+        let _room = self.shared.reading.take(cost.raw_size);
         let Some(mut detail) = self.meta.message(hit.message_id)? else {
             // Purgé depuis la dernière validation de l'index.
             return Ok(None);
@@ -319,16 +410,16 @@ impl Tenant {
         let snippet = if request.text.trim().is_empty() {
             None
         } else {
-            self.find_snippet(&detail, query)?
+            self.find_snippet(&detail, excerpts)?
         };
         Ok(Some(SearchHit {
             message: detail.id,
             date: hit.date,
             score: hit.score,
             has_attachments: detail.info.has_attachments(),
-            subject: detail.info.subject,
-            from: detail.info.from,
-            to: detail.info.to,
+            subject: listed_text(detail.info.subject),
+            from: listed_addresses(detail.info.from),
+            to: listed_addresses(detail.info.to),
             size: detail.raw_size,
             instances: detail.instances,
             snippet,
@@ -336,16 +427,14 @@ impl Tenant {
     }
 
     /// Premier passage qui contient un mot cherché : dans le corps, sinon dans une pièce jointe.
-    fn find_snippet(&self, detail: &MessageDetail, query: &Query) -> Result<Option<Snippet>> {
-        let matching = |text: &str, source: SnippetSource| {
-            let segments = snippet(text, query);
-            let found = segments.iter().any(|s| s.highlight);
-            found.then_some(Snippet { source, segments })
-        };
+    fn find_snippet(&self, detail: &MessageDetail, excerpts: &Excerpts) -> Result<Option<Snippet>> {
+        if excerpts.late() {
+            return Ok(None);
+        }
         if detail.raw_size <= MAX_SNIPPET_MESSAGE {
             match self.body_text(detail) {
                 Ok(body) => {
-                    if let Some(found) = matching(&body, SnippetSource::Body) {
+                    if let Some(found) = excerpts.matching(&body, SnippetSource::Body) {
                         return Ok(Some(found));
                     }
                 }
@@ -354,13 +443,35 @@ impl Tenant {
                 Err(e) => return Err(e),
             }
         }
-        for part in detail.info.parts.iter().filter(|p| searchable(p)) {
-            if let Some(text) = self.texts.get(&part.hash)? {
+        // Le texte que l'index a retenu, pas plus : un résultat ne peut pas venir d'ailleurs. La même
+        // pièce jointe deux fois y compte deux fois, mais ne se lit qu'une.
+        let mut left = self.shared.config.index.max_attachment_text_bytes;
+        let mut read: HashMap<BlobHash, usize> = HashMap::new();
+        let parts = detail.info.parts.iter().filter(|p| searchable(p));
+        for part in parts.take(MAX_ATTACHMENTS) {
+            if left == 0 || excerpts.late() {
+                break;
+            }
+            if let Some(len) = read.get(&part.hash) {
+                left = left.saturating_sub(*len);
+                continue;
+            }
+            let text = self.texts.get(&part.hash)?;
+            let len = text.as_ref().map_or(0, String::len);
+            read.insert(part.hash, len);
+            left = left.saturating_sub(len);
+            let taken = excerpts
+                .text_left
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(len));
+            if taken.is_err() {
+                break;
+            }
+            if let Some(text) = text {
                 let source = SnippetSource::Attachment {
                     ordinal: part.ordinal,
                     filename: part.filename.clone(),
                 };
-                if let Some(found) = matching(&text, source) {
+                if let Some(found) = excerpts.matching(&text, source) {
                     return Ok(Some(found));
                 }
             }
@@ -397,6 +508,24 @@ impl TenantHandle {
         let page = tenant.meta.list_messages(&inner, after, limit)?;
         tenant.note_access(access, AccessKind::Consultation, Some(archive));
         Ok(page)
+    }
+
+    /// Ce que lire ce message peut coûter en mémoire, connu avant de le lire. Rien n'est consulté :
+    /// le journal ne l'apprend pas.
+    pub fn read_cost(&self, access: &Access, id: MessageId) -> Result<ReadCost> {
+        let _op = self.0.enter_as(access)?;
+        let readable = self.0.readable(access)?;
+        let instances = self.0.meta.instances(id)?;
+        if !instances.iter().any(|i| readable.contains_key(&i.archive)) {
+            return Err(EngineError::NotFound);
+        }
+        let weight = self.0.meta.message_weight(id)?;
+        let weight = weight.ok_or(EngineError::NotFound)?;
+        Ok(ReadCost {
+            raw_size: weight.raw_size,
+            parts: weight.parts,
+            embeds: weight.embeds,
+        })
     }
 
     pub fn message(&self, access: &Access, id: MessageId) -> Result<MessageView> {
@@ -475,41 +604,17 @@ impl TenantHandle {
     ) -> Result<Page<MessageSummary>> {
         let tenant = &self.0;
         let _op = tenant.enter_as(access)?;
-        let limit = limit.clamp(1, 1000);
         if account.is_some_and(|a| !access.can_read_account(tenant.id, a)) {
             return Err(EngineError::NotFound);
         }
-        let mut items = Vec::new();
-        let mut more = false;
-        for archive in tenant.meta.archives(account)? {
-            if !archive.state.is_visible() || !access.can_read_account(tenant.id, archive.account) {
-                continue;
-            }
-            match tenant
-                .meta
-                .list_messages(&Scope::Archive(archive.id), after, limit)
-            {
-                Ok(page) => {
-                    more |= page.next.is_some();
-                    items.extend(page.items);
-                }
-                // Supprimée depuis la liste des archives.
-                Err(arcmail_meta::Error::NotFound(_)) => continue,
-                Err(e) => return Err(e.into()),
-            }
-            items.sort_by(|a: &MessageSummary, b| {
-                (b.date, b.instance.0).cmp(&(a.date, a.instance.0))
-            });
-            let keep = usize::try_from(limit).unwrap_or(1000);
-            more |= items.len() > keep;
-            items.truncate(keep);
-        }
-        let next = items.last().filter(|_| more).map(|m| Cursor {
-            date: m.date,
-            instance: m.instance,
-        });
+        let archives = tenant.meta.archives(account)?.into_iter();
+        let readable: Vec<ArchiveId> = archives
+            .filter(|a| a.state.is_visible() && access.can_read_account(tenant.id, a.account))
+            .map(|a| a.id)
+            .collect();
+        let page = tenant.meta.list_archives(&readable, after, limit)?;
         tenant.note_access(access, AccessKind::Consultation, None);
-        Ok(Page { items, next })
+        Ok(page)
     }
 
     /// Nombre de présences par dossier d'une archive lisible.
@@ -532,20 +637,34 @@ impl TenantHandle {
         let complete = tenant.complete_index()?;
         let (query, page) = tenant.run_search(request, &readable)?;
         let rebuilds = tenant.index.rebuilds();
-        let described: Vec<Result<Option<SearchHit>>> = tenant.shared.cpu.install(|| {
+        let excerpts = Excerpts {
+            excerpter: Excerpter::new(&query),
+            until: Instant::now() + tenant.shared.config.excerpt_time,
+            text_left: AtomicUsize::new(MAX_EXCERPT_TEXT),
+        };
+        let described: Vec<Result<Option<SearchHit>>> = tenant.shared.searching.install(|| {
             page.hits
                 .par_iter()
-                .map(|h| tenant.describe(h, request, &query, &readable))
+                .map(|h| tenant.describe(h, request, &excerpts, &readable))
                 .collect()
         });
-        let mut hits = Vec::with_capacity(described.len());
-        for hit in described {
-            hits.extend(hit?);
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(described.len());
+        let (mut next, mut kept, mut last) = (page.next, 0, None);
+        for (found, hit) in page.hits.iter().zip(described) {
+            if kept >= MAX_PAGE_BYTES {
+                next = last.map(|h: &Hit| h.cursor(request.sort));
+                break;
+            }
+            last = Some(found);
+            if let Some(hit) = hit? {
+                kept += weight(&hit);
+                hits.push(hit);
+            }
         }
         Ok(SearchPage {
             hits,
             total: page.total,
-            next: page.next,
+            next,
             complete: complete == Some(rebuilds),
         })
     }

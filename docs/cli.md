@@ -10,7 +10,7 @@ arcmail sync start 1
 arcmail search 'facture "mars 2026"'
 ```
 
-Un serveur IMAP signé par une autorité privée : `accounts add … --ca-file autorite.pem`, ou `accounts update <id> --ca-file autorite.pem`. Le fichier (PEM, sans clé privée) s'ajoute aux autorités du système et remplace une empreinte épinglée par `--pin`.
+Un serveur IMAP signé par une autorité privée : `accounts add … --ca-file autorite.pem`, ou `accounts update <id> --ca-file autorite.pem`. Le fichier (PEM, sans clé privée) s'ajoute aux autorités du système et remplace une empreinte épinglée par `--pin`. Le conteneur est en lecture seule : y passer le fichier par l'entrée standard, `docker compose exec -T arcmail arcmail accounts update <id> --ca-file /dev/stdin < autorite.pem`.
 
 ## Sur la machine du serveur
 
@@ -48,7 +48,7 @@ Un serveur IMAP signé par une autorité privée : `accounts add … --ca-file a
 
 ## Entretien et sauvegarde
 
-`maintenance status|run <tâche>|report <nom>|replace-journal|settings`, `backup status|run`. Avec `--data-dir` (serveur arrêté), `run` travaille au premier plan ; `backup run --to` choisit le dossier.
+`maintenance status|run <tâche>|report <nom>|replace-journal|settings`, `backup status|run|resume`. Avec `--data-dir` (serveur arrêté), `run` travaille au premier plan ; `backup run --to` choisit le dossier. `backup resume` reprend un dossier que l'instance a trouvé vide, ou qui servait à une autre copie d'elle ([entretien.md](entretien.md#sauvegarder-et-restaurer)).
 
 Sur la machine seulement : `backup list <dossier>`, `backup verify <dossier>`, `backup restore <dossier> <dossier vide>`. La clé maître n'est pas dans la sauvegarde : la donner par `--key-file` (clé de secours) ou `ARCMAIL_MASTER_KEY_FILE`.
 
@@ -58,6 +58,7 @@ Sur la machine seulement : `backup list <dossier>`, `backup verify <dossier>`, `
 
 Administrateur de l'instance seulement, vers un serveur.
 
+- `key rotate` (serveur arrêté) : change la clé maître et montre la nouvelle clé de secours dès qu'elle est en service. Une erreur veut dire que rien n'a changé ; ce qui reste à finir est un avertissement. L'ancienne relit encore les sauvegardes d'avant. Clé fournie par un secret séparé : `--new-key-file <fichier>`.
 - `clock show [--all]`, `clock accept [--all]` : montre l'heure du serveur, fait retaper « heure juste » (`--yes` pour un script). `--all` confirme chaque client qui l'attend ; code 7 si l'un échoue.
 - `rules show`, `rules confirm` : après une restauration ; il faut retaper le nom du client et la confirmation (script : `--name`, `--confirmation`).
 - `loss show <pack>`, `loss accept <pack>`, `loss list` : `accept` montre d'abord ce qui est perdu, puis demande le nom du client (`--yes` pour un script). Les alertes nomment le pack. `backup run --data-dir` liste les pertes acceptées.
@@ -68,8 +69,11 @@ Administrateur de l'instance seulement, vers un serveur.
 - `refused restore <id> [--snapshot]` : par le serveur ; avec `--data-dir` (serveur arrêté), `--from` choisit le dossier de sauvegarde.
 - `refused loss|abandon <id>`, `refused abandoned` : `abandon` montre la perte puis demande le nom (`--yes` pour un script). Rétention ou gels illisibles : `--yes` ne suffit pas, il faut retaper le nom et la confirmation affichée (script : `--name` et `--confirmation`).
 - `refused report <id>` : le rapport de la dernière restauration faite par le serveur.
+- `backup access` : après une restauration, qui peut se connecter et quels jetons sont suspendus ; `--settle` dit que c'est relu, `--keep <jeton>` garde un jeton, les autres sont révoqués.
+- `backup restore --accept-damage` (et `refused restore --accept-damage`) remet tout ce qui est sain quand le support de sauvegarde s'est abîmé, et liste les messages touchés ; sortie 7.
 - `backup restore --earlier-copies` reprend, pour chaque client absent, sa dernière bonne copie et en dit la date.
-- `backup verify` sort en 7 (« INCOMPLÈTE ») quand seuls des clients manquent ; `list` et `status` les montrent.
+- `backup run --data-dir`, `backup verify`, `backup restore` et `refused restore` rendent le même verdict : 0 seulement si rien ne manque par rapport à la dernière sauvegarde, 7 (« INCOMPLÈTE ») s'il manque quelque chose, 1 (« NON CONFORME ») pour un dégât non accepté ([entretien.md](entretien.md#sauvegarder-et-restaurer)). `verify` juge la sauvegarde nommée elle-même : une ancienne saine donne 0, et les plus récentes sont citées « à voir ». `list` et `status` montrent les clients absents.
+- Dernière sauvegarde illisible : `verify` et `restore` s'arrêtent et en proposent une autre, à nommer par `--snapshot`.
 
 ## Codes de sortie
 

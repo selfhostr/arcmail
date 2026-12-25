@@ -72,7 +72,7 @@ pub struct SyncRun {
     pub error: Option<String>,
 }
 
-/// Écarts de taille d'une archive, pas encore confirmés vus.
+/// Écarts de taille d'une archive, et messages rendus abîmés ou changés par le serveur, pas encore confirmés vus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SizeMismatches {
     pub archive: ArchiveId,
@@ -100,6 +100,16 @@ fn note_size_mismatches(conn: &Connection, run: i64, total: u64, now: Timestamp)
         "UPDATE sync_runs SET size_mismatches = ?2 WHERE id = ?1",
         params![run, total],
     )?;
+    note_doubtful(conn, archive, new, now)
+}
+
+/// `new` messages de plus à signaler dans cette archive, jusqu'à ce que quelqu'un dise les avoir vus.
+pub(crate) fn note_doubtful(
+    conn: &Connection,
+    archive: i64,
+    new: u64,
+    now: Timestamp,
+) -> Result<()> {
     conn.execute(
         "INSERT INTO size_mismatches (archive_id, count, first_at, last_at) \
          VALUES (?1, ?2, ?3, ?3) ON CONFLICT (archive_id) \
@@ -141,6 +151,12 @@ pub(crate) fn record_failure(
         .optional()?
     };
     match existing {
+        // Déjà dit. Le relire ne change rien.
+        Some((id, ..)) if f.archived => {
+            conn.prepare_cached("UPDATE failures SET permanent = 1, reason = ?2 WHERE id = ?1")?
+                .execute(params![id, clean(&f.reason)])?;
+            return Ok(false);
+        }
         // Même date : c'est le même lot rejoué, pas un nouvel essai.
         Some((_, _, last)) if last == now => return Ok(false),
         Some((id, attempts, _)) => {
@@ -155,7 +171,7 @@ pub(crate) fn record_failure(
             conn.prepare_cached(
                 "INSERT INTO failures (archive_id, folder_id, uid_validity, uid, import_ref, \
                  reason, attempts, first_at, last_at, permanent) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, 0)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, ?8)",
             )?
             .execute(params![
                 archive.0,
@@ -164,7 +180,8 @@ pub(crate) fn record_failure(
                 uid,
                 import_ref,
                 clean(&f.reason),
-                now
+                now,
+                f.archived
             ])?;
         }
     }

@@ -611,6 +611,7 @@ impl TenantHandle {
             Ok(()) => {}
         }
         lock(&tenant.refused).remove(&account);
+        tenant.probes.forget(account);
         tenant.shared.cleanups.stop_account(tenant.id, account);
         if let Err(e) = tenant.forget_account(job, &text, account) {
             // Le compte a disparu : la tâche reste ouverte, le prochain démarrage la termine.

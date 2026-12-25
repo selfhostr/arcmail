@@ -4,10 +4,13 @@
 //! écrasement ; le manifeste, écrit en dernier, prouve que l'export est complet. Tout le reste est
 //! rendu durable d'un coup, juste avant lui : attendre le disque à chaque fichier prenait des
 //! minutes pour quelques milliers de petits messages, sans rien garantir de plus.
+//!
+//! [`export_zip`] écrit la même chose directement dans un ZIP, sans arbre de fichiers : l'annuaire
+//! du ZIP s'écrit en dernier, un export interrompu ne se lit donc pas comme un ZIP.
 
 use crate::{
     headers,
-    import::Problem,
+    import::{CancelFlag, Problem},
     maildir::{FLAGS, KEYWORDS_FILE},
     manifest::{ExportError, MANIFEST_NAME, ManifestWriter, at, hash_file},
     mbox::{NO_EOL_SENDER, SENDER},
@@ -17,11 +20,12 @@ use arcmail_core::{BlobHash, FolderPath, Timestamp};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::{NamedTempFile, TempDir, TempPath};
+use zip::{CompressionMethod, ZipWriter, result::ZipError, write::SimpleFileOptions};
 
 /// Un message à exporter.
 #[derive(Clone, Debug)]
@@ -119,10 +123,97 @@ fn size_of(content: &[u8]) -> u64 {
     u64::try_from(content.len()).unwrap_or(u64::MAX)
 }
 
+/// Où vont les fichiers.
+enum Out {
+    Tree {
+        /// Ouvert avant la première écriture : le noyau signale alors toute erreur survenue
+        /// depuis.
+        opened: File,
+    },
+    Zip(Box<Zip>),
+}
+
+/// Efface le ZIP d'un export qui n'a pas abouti. `ZipWriter` écrit son annuaire quand on le
+/// lâche : sans cela, un export arrêté en route laisserait un ZIP valable auquel il manque des
+/// messages.
+struct Unfinished(Option<PathBuf>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take()
+            && let Err(e) = fs::remove_file(&path)
+        {
+            tracing::error!(error = %e, "ZIP d'un export interrompu non effacé");
+        }
+    }
+}
+
+struct Zip {
+    writer: ZipWriter<BufWriter<File>>,
+    /// Après `writer` : lâché après lui.
+    unfinished: Unfinished,
+    path: PathBuf,
+    /// Manifeste et fichiers d'attente, à côté du ZIP, effacés avec l'export.
+    _scratch: TempDir,
+    taken: HashSet<String>,
+    cancel: CancelFlag,
+}
+
+/// Niveau par défaut : le niveau 1 de zlib-rs ne réduit presque pas le base64 des pièces.
+fn entry_options() -> SimpleFileOptions {
+    SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(true)
+}
+
+fn zip_failure(path: &Path) -> impl FnOnce(ZipError) -> ExportError + '_ {
+    move |e| {
+        at(path)(match e {
+            ZipError::Io(e) => e,
+            e => io::Error::other(e),
+        })
+    }
+}
+
+impl Zip {
+    fn start(&mut self, name: &str) -> Result<(), ExportError> {
+        self.taken.insert(name.to_owned());
+        let options = entry_options();
+        self.writer
+            .start_file(name, options)
+            .map_err(zip_failure(&self.path))
+    }
+
+    fn write(&mut self, content: &[u8]) -> Result<(), ExportError> {
+        self.writer.write_all(content).map_err(at(&self.path))
+    }
+
+    /// Recopie un fichier dans l'entrée ouverte, avec sa taille et son empreinte.
+    fn copy(&mut self, from: &Path) -> Result<(u64, blake3::Hash), ExportError> {
+        let mut file = File::open(from).map_err(at(from))?;
+        let mut buffer = vec![0; 256 << 10];
+        let mut hasher = blake3::Hasher::new();
+        let mut size = 0;
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(at(&self.path)(io::Error::other("export annulé")));
+            }
+            let read = file.read(&mut buffer).map_err(at(from))?;
+            if read == 0 {
+                return Ok((size, hasher.finalize()));
+            }
+            let chunk = &buffer[..read];
+            hasher.update(chunk);
+            size += size_of(chunk);
+            self.write(chunk)?;
+        }
+    }
+}
+
 struct Run {
+    /// L'arbre exporté, ou le dossier d'attente d'un ZIP.
     root: PathBuf,
-    /// Ouvert avant la première écriture : le noyau signale alors toute erreur survenue depuis.
-    opened: File,
+    out: Out,
     manifest: ManifestWriter,
     report: ExportReport,
     names: Names,
@@ -133,12 +224,38 @@ impl Run {
     fn start(target: &Path) -> Result<Self, ExportError> {
         prepare(target)?;
         let opened = File::open(target).map_err(at(target))?;
+        Self::new(target.to_owned(), Out::Tree { opened })
+    }
+
+    /// `target` ne doit pas exister.
+    fn start_zip(target: &Path, cancel: &CancelFlag) -> Result<Self, ExportError> {
+        let parent = target.parent().unwrap_or(Path::new("."));
+        let scratch = TempDir::new_in(parent).map_err(at(parent))?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(at(target))?;
+        let root = scratch.path().to_owned();
+        let zip = Zip {
+            writer: ZipWriter::new(BufWriter::new(file)),
+            unfinished: Unfinished(Some(target.to_owned())),
+            path: target.to_owned(),
+            _scratch: scratch,
+            taken: HashSet::new(),
+            cancel: cancel.clone(),
+        };
+        Self::new(root, Out::Zip(Box::new(zip)))
+    }
+
+    fn new(root: PathBuf, out: Out) -> Result<Self, ExportError> {
         let mut names = Names::default();
         names.claim("", MANIFEST_NAME, &[]);
+        let manifest = ManifestWriter::create(&root)?;
         Ok(Self {
-            root: target.to_owned(),
-            opened,
-            manifest: ManifestWriter::create(target)?,
+            root,
+            out,
+            manifest,
             report: ExportReport::default(),
             names,
             dirs: HashMap::new(),
@@ -151,19 +268,106 @@ impl Run {
         Ok(())
     }
 
-    fn mkdir(&self, rel: &str) -> Result<(), ExportError> {
-        let path = self.root.join(rel);
-        fs::create_dir(&path).map_err(at(&path))
+    fn mkdir(&mut self, rel: &str) -> Result<(), ExportError> {
+        match &mut self.out {
+            Out::Tree { .. } => {
+                let path = self.root.join(rel);
+                fs::create_dir(&path).map_err(at(&path))
+            }
+            Out::Zip(zip) => zip
+                .writer
+                .add_directory(rel, entry_options())
+                .map_err(zip_failure(&zip.path)),
+        }
+    }
+
+    /// Écrit `content` dans le premier nom libre parmi `name(1)`, `name(2)`, … du dossier `dir`.
+    fn publish(
+        &mut self,
+        dir: &str,
+        content: &[u8],
+        date: Option<Timestamp>,
+        name: impl Fn(u32) -> String,
+    ) -> Result<String, ExportError> {
+        match &mut self.out {
+            Out::Tree { .. } => publish(&self.root.join(dir), content, date, name),
+            Out::Zip(zip) => {
+                let free = (1..10_000)
+                    .map(&name)
+                    .find(|n| !zip.taken.contains(&join(dir, n)))
+                    .ok_or_else(|| ExportError::Exists(join(dir, &name(1)).into()))?;
+                zip.start(&join(dir, &free))?;
+                zip.write(content)?;
+                Ok(free)
+            }
+        }
     }
 
     fn finish(mut self) -> Result<ExportReport, ExportError> {
-        // Fichiers et dossiers, en une fois. Attend aussi ce que d'autres écrivent sur ce disque.
-        rustix::fs::syncfs(&self.opened)
-            .map_err(io::Error::from)
-            .map_err(at(&self.root))?;
-        self.report.manifest = self.manifest.finish()?;
-        self.opened.sync_all().map_err(at(&self.root))?;
+        match self.out {
+            Out::Tree { opened } => {
+                // Fichiers et dossiers, en une fois. Attend aussi ce que d'autres écrivent sur ce
+                // disque.
+                rustix::fs::syncfs(&opened)
+                    .map_err(io::Error::from)
+                    .map_err(at(&self.root))?;
+                self.report.manifest = self.manifest.finish()?;
+                opened.sync_all().map_err(at(&self.root))?;
+            }
+            Out::Zip(mut zip) => {
+                // Arrêté en route : la source s'est tue, il manque des messages.
+                if zip.cancel.is_cancelled() {
+                    return Err(at(&zip.path)(io::Error::other("export annulé")));
+                }
+                let manifest = self.manifest.finish()?;
+                zip.start(MANIFEST_NAME)?;
+                zip.copy(&manifest)?;
+                let Zip {
+                    writer,
+                    mut unfinished,
+                    path,
+                    ..
+                } = *zip;
+                let buffered = writer.finish().map_err(zip_failure(&path))?;
+                let file = buffered
+                    .into_inner()
+                    .map_err(|e| at(&path)(e.into_error()))?;
+                file.sync_all().map_err(at(&path))?;
+                unfinished.0 = None;
+                self.report.manifest = path;
+            }
+        }
         Ok(self.report)
+    }
+}
+
+/// Ce que [`export_zip`] écrit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZipLayout {
+    Eml,
+    Maildir,
+    /// `grouped` : les messages d'un même dossier se suivent, et vont droit dans le ZIP. Sinon
+    /// chaque dossier passe d'abord par un fichier d'attente.
+    Mbox {
+        grouped: bool,
+    },
+}
+
+/// Comme les exports en arbre, mais dans le ZIP `target`, qui ne doit pas exister.
+pub fn export_zip<I>(
+    target: &Path,
+    layout: ZipLayout,
+    messages: I,
+    cancel: &CancelFlag,
+) -> Result<ExportReport, ExportError>
+where
+    I: IntoIterator<Item = Result<ExportMessage, String>>,
+{
+    let run = Run::start_zip(target, cancel)?;
+    match layout {
+        ZipLayout::Eml => eml(run, messages),
+        ZipLayout::Maildir => maildir(run, messages),
+        ZipLayout::Mbox { grouped } => mbox(run, messages, grouped),
     }
 }
 
@@ -186,7 +390,13 @@ pub fn export_eml_tree<I>(target: &Path, messages: I) -> Result<ExportReport, Ex
 where
     I: IntoIterator<Item = Result<ExportMessage, String>>,
 {
-    let mut run = Run::start(target)?;
+    eml(Run::start(target)?, messages)
+}
+
+fn eml<I>(mut run: Run, messages: I) -> Result<ExportReport, ExportError>
+where
+    I: IntoIterator<Item = Result<ExportMessage, String>>,
+{
     for item in messages {
         let message = match item {
             Ok(message) => message,
@@ -224,18 +434,13 @@ where
             .unwrap_or_else(|| "sans-sujet".into());
         let hash = BlobHash::of(&message.raw).to_string();
         let stem = format!("{date}_{subject}_{}", &hash[..16]);
-        let name = publish(
-            &run.root.join(&rel),
-            &message.raw,
-            message.internal_date,
-            |n| {
-                if n == 1 {
-                    format!("{stem}.eml")
-                } else {
-                    format!("{stem}_{n}.eml")
-                }
-            },
-        )?;
+        let name = run.publish(&rel, &message.raw, message.internal_date, |n| {
+            if n == 1 {
+                format!("{stem}.eml")
+            } else {
+                format!("{stem}_{n}.eml")
+            }
+        })?;
         run.manifest.file(
             &join(&rel, &name),
             size_of(&message.raw),
@@ -278,7 +483,31 @@ pub fn export_mbox<I>(target: &Path, messages: I) -> Result<ExportReport, Export
 where
     I: IntoIterator<Item = Result<ExportMessage, String>>,
 {
-    let mut run = Run::start(target)?;
+    mbox(Run::start(target)?, messages, false)
+}
+
+/// Le mbox en cours d'écriture dans le ZIP.
+struct OpenEntry {
+    folder: Vec<String>,
+    rel: String,
+    hasher: blake3::Hasher,
+    size: u64,
+}
+
+impl OpenEntry {
+    fn close(self, manifest: &mut ManifestWriter) -> Result<(), ExportError> {
+        manifest.file(&self.rel, self.size, self.hasher.finalize())
+    }
+}
+
+fn mbox<I>(mut run: Run, messages: I, grouped: bool) -> Result<ExportReport, ExportError>
+where
+    I: IntoIterator<Item = Result<ExportMessage, String>>,
+{
+    let direct = grouped && matches!(run.out, Out::Zip(_));
+    let mut current: Option<OpenEntry> = None;
+    let mut written: HashSet<Vec<String>> = HashSet::new();
+    let mut made: HashSet<String> = HashSet::new();
     // Dossier -> (chemin final relatif, fichier temporaire).
     let mut files: BTreeMap<Vec<String>, (String, TempPath)> = BTreeMap::new();
     let mut names_of: HashMap<Vec<String>, String> = HashMap::new();
@@ -298,7 +527,16 @@ where
         }
         flags_dropped |= !message.flags.is_empty();
         let folder = path_of(&message.folder);
-        if !files.contains_key(&folder) {
+        let known = if direct {
+            current.as_ref().is_some_and(|e| e.folder == folder)
+        } else {
+            files.contains_key(&folder)
+        };
+        if !known {
+            // Avant tout autre ajout au ZIP, qui fermerait l'entrée sans que le manifeste le sache.
+            if let Some(entry) = current.take() {
+                entry.close(&mut run.manifest)?;
+            }
             let mut parent = String::new();
             for depth in 1..=folder.len() {
                 let prefix = folder[..depth].to_vec();
@@ -324,15 +562,38 @@ where
                 };
                 if depth < folder.len() {
                     parent = format!("{rel}.sbd");
-                    if !run.root.join(&parent).is_dir() {
+                    if made.insert(parent.clone()) {
                         run.mkdir(&parent)?;
                     }
                 }
             }
             // Le manifeste garde le nom sans extension pour le dossier, le fichier la porte.
             let rel = format!("{}.mbox", names_of[&folder]);
-            let temp = NamedTempFile::new_in(&run.root).map_err(at(&run.root))?;
-            files.insert(folder.clone(), (rel, temp.into_temp_path()));
+            if let (true, Out::Zip(zip)) = (direct, &mut run.out) {
+                // Un dossier qui revient après avoir été fermé ne se rouvre pas dans un ZIP :
+                // mieux vaut échouer que perdre ses messages.
+                if !written.insert(folder.clone()) {
+                    return Err(ExportError::Exists(rel.into()));
+                }
+                zip.start(&rel)?;
+                current = Some(OpenEntry {
+                    folder: folder.clone(),
+                    rel,
+                    hasher: blake3::Hasher::new(),
+                    size: 0,
+                });
+            } else {
+                let temp = NamedTempFile::new_in(&run.root).map_err(at(&run.root))?;
+                files.insert(folder.clone(), (rel, temp.into_temp_path()));
+            }
+        }
+        if let (Some(entry), Out::Zip(zip)) = (&mut current, &mut run.out) {
+            let bytes = mbox_entry(&message);
+            entry.hasher.update(&bytes);
+            entry.size += size_of(&bytes);
+            zip.write(&bytes)?;
+            run.report.messages += 1;
+            continue;
         }
         // Un seul fichier ouvert à la fois, quel que soit le nombre de dossiers.
         if open.as_ref().is_none_or(|(f, _)| *f != folder) {
@@ -350,11 +611,19 @@ where
         run.report.messages += 1;
     }
     drop(open);
+    if let Some(entry) = current {
+        entry.close(&mut run.manifest)?;
+    }
     for (_, (rel, temp)) in files {
-        let path = run.root.join(&rel);
-        temp.persist_noclobber(&path)
-            .map_err(|e| at(&path)(e.error))?;
-        let (size, hash) = hash_file(&path).map_err(at(&path))?;
+        let (size, hash) = if let Out::Zip(zip) = &mut run.out {
+            zip.start(&rel)?;
+            zip.copy(&temp)?
+        } else {
+            let path = run.root.join(&rel);
+            temp.persist_noclobber(&path)
+                .map_err(|e| at(&path)(e.error))?;
+            hash_file(&path).map_err(at(&path))?
+        };
         run.manifest.file(&rel, size, hash)?;
     }
     if flags_dropped {
@@ -398,7 +667,7 @@ impl Run {
             self.mkdir(&join(&rel, sub))?;
         }
         if !inbox {
-            let marker = publish(&self.root.join(&rel), b"", None, |_| "maildirfolder".into())?;
+            let marker = self.publish(&rel, b"", None, |_| "maildirfolder".into())?;
             self.manifest
                 .file(&join(&rel, &marker), 0, blake3::hash(b""))?;
         }
@@ -415,7 +684,13 @@ pub fn export_maildir<I>(target: &Path, messages: I) -> Result<ExportReport, Exp
 where
     I: IntoIterator<Item = Result<ExportMessage, String>>,
 {
-    let mut run = Run::start(target)?;
+    maildir(Run::start(target)?, messages)
+}
+
+fn maildir<I>(mut run: Run, messages: I) -> Result<ExportReport, ExportError>
+where
+    I: IntoIterator<Item = Result<ExportMessage, String>>,
+{
     let mut folders: BTreeMap<Vec<String>, MaildirFolder> = BTreeMap::new();
     let mut dropped: HashSet<String> = HashSet::new();
     for item in messages {
@@ -470,12 +745,9 @@ where
             1 => stem,
             n => format!("{stem}_{n}"),
         };
-        let name = publish(
-            &run.root.join(&cur),
-            &message.raw,
-            message.internal_date,
-            |_| format!("{numbered}.arcmail:2,{letters}"),
-        )?;
+        let name = run.publish(&cur, &message.raw, message.internal_date, |_| {
+            format!("{numbered}.arcmail:2,{letters}")
+        })?;
         run.manifest.file(
             &join(&cur, &name),
             size_of(&message.raw),
@@ -493,7 +765,7 @@ where
             .enumerate()
             .map(|(i, k)| format!("{i} {k}\n"))
             .collect();
-        let name = publish(&run.root.join(&state.rel), content.as_bytes(), None, |_| {
+        let name = run.publish(&state.rel, content.as_bytes(), None, |_| {
             KEYWORDS_FILE.into()
         })?;
         run.manifest.file(

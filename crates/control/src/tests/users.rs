@@ -663,3 +663,33 @@ fn a_session_opened_before_the_port_column_stays_an_administration_one() {
     let c = env.open();
     assert!(c.authenticate(session.secret.expose()).is_ok());
 }
+
+#[test]
+fn a_new_password_has_twelve_characters_and_an_older_shorter_one_still_works() {
+    let env = Env::new();
+    let c = env.open();
+    let eleven = NewUser {
+        login: "onze",
+        password: "onze lettre",
+    };
+    assert!(matches!(
+        c.create_user(&op(), eleven, false),
+        Err(ControlError::Invalid(_))
+    ));
+    let twelve = NewUser {
+        login: "douze",
+        password: "douze lettre",
+    };
+    c.create_user(&op(), twelve, false).unwrap();
+    // Un mot de passe de dix caractères, posé par une version précédente.
+    let hash = crate::users::hash_password(&c.options.password_params, "dix lettre").unwrap();
+    c.write(|tx| {
+        tx.execute(
+            "UPDATE users SET password_hash = ?1 WHERE login = 'douze'",
+            [&hash],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    c.login("douze", "dix lettre", "s").unwrap();
+}

@@ -67,7 +67,9 @@ impl TenantHandle {
                 server: Some(server),
             };
             let row = tenant.account_row(&settings, password.as_ref(), previous.as_ref())?;
-            tenant.imap_config(&row)
+            let config = tenant.imap_config(&row)?;
+            tenant.probes.count()?;
+            Ok(config)
         })
         .await
         .map_err(|e| EngineError::Internal(e.to_string()))??;

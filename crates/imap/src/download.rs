@@ -7,7 +7,7 @@ use crate::{
     session::{Fetched, Session},
     wire::{Status, WireError},
 };
-use arcmail_core::{IncomingMessage, Origin};
+use arcmail_core::{IncomingMessage, Origin, SinkError};
 
 pub(crate) const GONE: &str = "supprimé du serveur avant d'avoir pu être archivé";
 
@@ -16,6 +16,7 @@ pub(crate) enum DownloadError {
     Wire(WireError),
     /// Ce dossier ne peut pas continuer.
     Folder(String),
+    Sink(SinkError),
 }
 
 impl From<WireError> for DownloadError {
@@ -44,6 +45,17 @@ fn refusal(text: &str) -> String {
     format!("le serveur refuse de le livrer : {text}")
 }
 
+/// Ce qu'on laisse venir pour un message annoncé à cette taille : des serveurs se trompent un peu. Au-delà,
+/// il est redemandé seul, avec la place du plus gros message permis. Sans cette borne, des tailles
+/// annoncées minuscules feraient entrer bien plus que la mémoire réservée.
+fn allowance(announced: Option<u32>, config: &ImapConfig) -> u64 {
+    let Some(size) = announced.map(u64::from) else {
+        return config.max_message_bytes;
+    };
+    let slack = (size / 2).max(64 * 1024);
+    size.saturating_add(slack).min(config.max_message_bytes)
+}
+
 pub(crate) async fn download(
     session: &mut Session,
     config: &ImapConfig,
@@ -51,14 +63,11 @@ pub(crate) async fn download(
     batch: &Batch,
 ) -> Result<Download, DownloadError> {
     let uids: Vec<u32> = batch.uids.iter().map(|u| u.0).collect();
-    let announced = batch
-        .uids
-        .iter()
-        .filter_map(|u| u.1.map(u64::from))
-        .fold(0u64, u64::saturating_add);
-    let budget = announced.saturating_add(config.max_message_bytes);
+    let allowed = batch.uids.iter().map(|u| allowance(u.1, config));
+    let largest = allowed.clone().max().unwrap_or(0);
+    let budget = allowed.fold(0u64, u64::saturating_add);
     let (mut found, done) = session
-        .fetch_bodies(&uids, &uid_set(&uids), config.max_message_bytes, budget)
+        .fetch_bodies(&uids, &uid_set(&uids), largest, budget)
         .await?;
     if done.status != Status::Ok && uids.len() > 1 {
         return Ok(Download::Split);
@@ -70,14 +79,15 @@ pub(crate) async fn download(
         ..Delivery::default()
     };
     let mut bad = Vec::new();
-    for &uid in &uids {
+    for &(uid, announced) in &batch.uids {
         let mut fetched = found.remove(&uid).unwrap_or_default();
-        let Some(body) = fetched.body.take() else {
+        let Some(mut body) = fetched.body.take() else {
             bad.push((uid, "le serveur n'a renvoyé aucun contenu".to_owned()));
             continue;
         };
         let received = length(&body);
-        match fetched.size.map(u64::from) {
+        // La taille lue pour former le lot vaut quand le serveur ne la répète pas ici.
+        match fetched.size.or(announced).map(u64::from) {
             Some(size) if received == 0 && size > 0 => {
                 bad.push((
                     uid,
@@ -85,8 +95,12 @@ pub(crate) async fn download(
                 ));
                 continue;
             }
-            Some(size) if size != received => {
-                if config.strict_size || refused.is_some() {
+            // IMAP interdit l'octet nul dans un message : c'est la marque d'un fichier mal relu, même quand
+            // la taille est bonne.
+            size if size.is_some_and(|s| s != received) || body.contains(&0) => {
+                let wrong = size.filter(|s| *s != received);
+                let size = size.unwrap_or(received);
+                if refused.is_some() || (wrong.is_some() && config.strict_size) {
                     bad.push((
                         uid,
                         format!("taille incohérente : {size} octets annoncés, {received} reçus"),
@@ -96,7 +110,7 @@ pub(crate) async fn download(
                 // Certains serveurs annoncent des tailles fausses. Deux lectures identiques
                 // valent mieux que pas d'archive ; l'écart reste signalé.
                 let (mut again, done) = session
-                    .fetch_bodies(&[uid], &uid.to_string(), config.max_message_bytes, budget)
+                    .fetch_bodies(&[uid], &uid.to_string(), largest, largest)
                     .await?;
                 match again.remove(&uid).and_then(|f| f.body) {
                     _ if done.status != Status::Ok => {
@@ -105,6 +119,10 @@ pub(crate) async fn download(
                     }
                     Some(second) if second == body => {
                         delivery.mismatched.push((uid, size, received));
+                    }
+                    // La première lecture était abîmée, celle-ci ne l'est pas.
+                    Some(second) if length(&second) == size && !second.contains(&0) => {
+                        body = second;
                     }
                     Some(second) => {
                         bad.push((

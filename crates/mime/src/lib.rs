@@ -5,8 +5,10 @@ mod scan;
 mod split;
 mod text;
 
-pub use inspect::{Contents, MAX_BODY_TEXT, contents, extract_part, headers, inspect};
+pub use inspect::{
+    Contents, MAX_BODY_TEXT, contents, extract_part, extract_parts, headers, inspect,
+};
 pub use split::{
-    JoinError, MAX_MESSAGE_LEN, MIN_BASE64_PART, MIN_VERBATIM_PART, RECIPE_VERSION, Split, join,
-    literal_recipe, split,
+    JoinError, MAX_MESSAGE_LEN, MIN_BASE64_PART, MIN_VERBATIM_PART, RECIPE_VERSION, Split,
+    announced, body_from_recipe, join, literal_recipe, split,
 };

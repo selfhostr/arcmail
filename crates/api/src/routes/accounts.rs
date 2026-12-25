@@ -6,16 +6,14 @@ use crate::{
     dto,
     error::{ApiError, ErrorBody},
     extract::{ApiJson, ApiPath, ApiQuery, Auth},
-    limit::Probes,
     state::AppState,
 };
 use arcmail_control::{Access, SessionPort};
 use arcmail_core::{AccountId, BlobHash, TenantId};
 use arcmail_engine::{AccountSettings, AccountView, Secret, ServerSettings, TenantHandle, TlsMode};
 use arcmail_imap::ConnectionInfo;
-use axum::{Extension, Json, extract::State, http::StatusCode};
+use axum::{Json, extract::State, http::StatusCode};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -249,34 +247,24 @@ async fn update_account(
     responses((status = 200, body = ConnectionTest), (status = "default", body = ErrorBody)))]
 async fn test_account(
     State(app): State<AppState>,
-    Extension(probes): Extension<Arc<Probes>>,
     auth: Auth,
     ApiPath((tenant, account)): ApiPath<(TenantId, AccountId)>,
 ) -> Result<Json<ConnectionTest>, ApiError> {
-    let handle = prober(&app, &probes, &auth, tenant).await?;
+    let handle = prober(&app, &auth, tenant).await?;
     let _slot = app.tenant_slot(tenant).await?;
     let info = handle.test_account(&auth.access, account).await?;
     Ok(Json(info.into()))
 }
 
-/// Le client, pour qui peut y gérer les comptes et n'a pas épuisé ses essais : sans limite, un
-/// essai servirait à deviner des mots de passe ou à sonder un réseau.
-async fn prober(
-    app: &AppState,
-    probes: &Probes,
-    auth: &Auth,
-    tenant: TenantId,
-) -> Result<TenantHandle, ApiError> {
-    let handle = app
-        .tenant(auth.access.clone(), tenant, move |t, access| {
-            if !access.can_manage_accounts(tenant) {
-                return Err(ApiError::forbidden());
-            }
-            Ok(t.clone())
-        })
-        .await?;
-    probes.take(tenant)?;
-    Ok(handle)
+/// Le client, pour qui peut y gérer les comptes. Le moteur compte les essais.
+async fn prober(app: &AppState, auth: &Auth, tenant: TenantId) -> Result<TenantHandle, ApiError> {
+    app.tenant(auth.access.clone(), tenant, move |t, access| {
+        if !access.can_manage_accounts(tenant) {
+            return Err(ApiError::forbidden());
+        }
+        Ok(t.clone())
+    })
+    .await
 }
 
 impl From<ConnectionInfo> for ConnectionTest {
@@ -298,13 +286,13 @@ pub(crate) struct ImapTestInput {
 }
 
 /// Essaie des réglages pas encore enregistrés, sans rien enregistrer ni archiver. Dix essais par
-/// minute et soixante par heure et par client, essais des comptes enregistrés compris.
+/// minute et soixante par heure et par client. Comptent aussi les essais des comptes enregistrés, et
+/// chaque connexion ratée d'un compte qui n'a encore jamais marché avec ses réglages.
 #[utoipa::path(post, path = "/tenants/{tenant}/imap-test", tag = "accounts",
     params(("tenant" = String, Path)), request_body = ImapTestInput,
     responses((status = 200, body = ConnectionTest), (status = "default", body = ErrorBody)))]
 async fn imap_test(
     State(app): State<AppState>,
-    Extension(probes): Extension<Arc<Probes>>,
     auth: Auth,
     ApiPath(tenant): ApiPath<TenantId>,
     ApiJson(body): ApiJson<ImapTestInput>,
@@ -312,7 +300,7 @@ async fn imap_test(
     let server = body.server.into_engine()?;
     let password = body.password.map(Secret::new);
     let account = body.account.map(AccountId);
-    let handle = prober(&app, &probes, &auth, tenant).await?;
+    let handle = prober(&app, &auth, tenant).await?;
     let _slot = app.tenant_slot(tenant).await?;
     let info = handle
         .test_settings(&auth.access, account, server, password)

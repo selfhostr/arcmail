@@ -545,7 +545,7 @@ fn a_missing_tenant_is_named_restored_or_abandoned() {
     std::fs::rename(&folder, home.join("ecarte")).unwrap();
 
     // Ce qui n'est pas dans une sauvegarde est nommé, sans « non conforme ».
-    let report = text(&local.run(&backup));
+    let report = local.exits(&backup, 7);
     assert!(
         report.contains(&format!("Absent : client {tenant}")),
         "{report}"
@@ -560,7 +560,8 @@ fn a_missing_tenant_is_named_restored_or_abandoned() {
     let restore = ["backup", "restore", "saves", "neuf", "--key-file", "cle"];
     let mut earlier = restore.to_vec();
     earlier.extend(["--earlier-copies", "--yes"]);
-    let restored = local.exits(&earlier, 0);
+    let restored = local.exits(&earlier, 7);
+    assert!(!restored.contains("fidèle"), "{restored}");
     let said = format!("client {tenant} : repris de la sauvegarde");
     assert!(restored.contains(&said), "{restored}");
     assert!(restored.contains(" du 2"), "{restored}");
@@ -786,4 +787,80 @@ fn a_second_factor_is_asked_and_can_be_reset_on_the_server() {
     let out = cli.with_input(&sign_in, PASSWORD);
     assert!(out.status.success(), "{}", text(&out));
     stop(server);
+}
+
+/// La clé change serveur arrêté ; l'ancienne ne l'ouvre plus, mais relit toujours une sauvegarde d'avant.
+#[test]
+fn the_master_key_is_changed_while_the_server_is_stopped() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let local = Cli {
+        home,
+        url: "http://127.0.0.1:1".into(),
+    };
+    let init = [
+        "init",
+        "--data-dir",
+        "data",
+        "--login",
+        "admin",
+        "--password-stdin",
+        "--tenant",
+        "Essai",
+    ];
+    assert!(
+        local
+            .with_input(&init, &format!("{PASSWORD}\n"))
+            .status
+            .success()
+    );
+    let export = |name: &str| {
+        let key = local.run(&["key", "export", "--data-dir", "data"]).stdout;
+        std::fs::write(home.join(name), &key).unwrap();
+        String::from_utf8(key).unwrap()
+    };
+    let old = export("ancienne");
+    std::fs::create_dir(home.join("saves")).unwrap();
+    local.exits(&["backup", "run", "--data-dir", "data", "--to", "saves"], 0);
+
+    let rotate = ["key", "rotate", "--data-dir", "data", "--yes"];
+    let server = start(home, "data");
+    let refused = local.exits(&rotate, 5);
+    assert!(refused.contains("déjà ouvert"), "{refused}");
+    stop(server);
+    // Sans terminal ni `--yes`, rien ne change.
+    local.exits(&rotate[..4], 2);
+    assert_eq!(export("inchangee"), old);
+
+    let shown = local.exits(&rotate, 0);
+    let new = export("nouvelle");
+    assert_ne!(new, old);
+    assert!(shown.contains(new.trim()) && !shown.contains(old.trim()));
+    let verify = |key: &str| ["backup", "verify", "saves", "--key-file", key].map(str::to_owned);
+    let run = |args: [String; 5], code| {
+        local.exits(&args.each_ref().map(String::as_str), code);
+    };
+    run(verify("ancienne"), 0);
+    run(verify("nouvelle"), 1);
+    local.exits(&["backup", "run", "--data-dir", "data", "--to", "saves"], 0);
+    run(verify("nouvelle"), 0);
+
+    // Clé fournie par un secret séparé : Arcmail écrit la nouvelle à côté, l'exploitant la met en place.
+    let secret = home.join("secret");
+    std::fs::rename(home.join("data/master.key"), &secret).unwrap();
+    let external = |args: &[&str]| {
+        let mut command = local.command(args);
+        command
+            .env("ARCMAIL_MASTER_KEY_FILE", &secret)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(external(&rotate).status.code(), Some(2));
+    let with_file = [&rotate[..], &["--new-key-file", "suivante"]].concat();
+    let out = external(&with_file);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!external(&["doctor", "--data-dir", "data"]).status.success());
+    std::fs::rename(home.join("suivante"), &secret).unwrap();
+    let out = external(&["doctor", "--data-dir", "data"]);
+    assert!(out.status.success(), "{}", text(&out));
 }

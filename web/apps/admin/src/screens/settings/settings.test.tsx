@@ -79,7 +79,7 @@ describe('réglages', () => {
   it('refuse un réseau illisible sans l’envoyer', async () => {
     const user = open('/settings');
     await user.click(await screen.findByText('Avancé'));
-    const field = await text('Serveurs mail autorisés');
+    const field = await text('Réseaux autorisés');
     const before = field.value;
     await user.clear(field);
     await user.type(field, 'nimporte{Enter}');

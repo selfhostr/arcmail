@@ -1,9 +1,11 @@
 //! Parcours complet du journal : sert à la vérification et à l'ouverture.
 
 use crate::{
+    anchor::RFC3161,
     error::{Context, Result},
-    event::{Event, KnownEvent},
+    event::{AnchorReceipt, Event, KnownEvent},
     files::{self, date_of, month_name, next_line},
+    folder::open_plain,
     format::{self, genesis},
     replace::ReplacedJournal,
     seal::{self, StoredSeal},
@@ -13,8 +15,7 @@ use arcmail_core::{BlobHash, TenantId};
 use jiff::{Timestamp, civil::Date};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
-    fs::File,
+    collections::{BTreeMap, HashMap, HashSet},
     io::{BufReader, Read},
     ops::RangeBounds,
     path::Path,
@@ -127,6 +128,8 @@ pub(crate) struct Scan {
     pub quarantined: HashSet<String>,
     pub seals: Vec<StoredSeal>,
     pub recorded_seals: HashMap<Date, BlobHash>,
+    /// Jours ancrés, et par quelle ancre.
+    pub anchored: HashSet<(Date, String)>,
     /// Entrées qui citent un journal remplacé, avec leur numéro.
     pub cited: Vec<(u64, KnownEvent)>,
 }
@@ -204,6 +207,7 @@ pub(crate) fn scan(dir: &Path, tenant: TenantId, snapshot: Option<Snapshot>) -> 
     let mut scrubs = Vec::new();
     let mut recorded_seals = HashMap::new();
     let mut cited = Vec::new();
+    let mut anchored: BTreeMap<(Date, String), Vec<AnchorReceipt>> = BTreeMap::new();
     let mut range_at = 0;
     let mut late_reported = None;
 
@@ -215,7 +219,7 @@ pub(crate) fn scan(dir: &Path, tenant: TenantId, snapshot: Option<Snapshot>) -> 
     let mut buf = Vec::new();
     for (index, (name, limit)) in listed.iter().enumerate() {
         let path = dir.join(name);
-        let file = match File::open(&path) {
+        let file = match open_plain(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 w.push(K::MissingFile, name, None, None, "fichier disparu");
@@ -373,6 +377,13 @@ pub(crate) fn scan(dir: &Path, tenant: TenantId, snapshot: Option<Snapshot>) -> 
                         quarantined.insert(saved_as.clone());
                         quarantines.push((e.seq, saved_as, digest));
                     }
+                    Event::Known(KnownEvent::Anchored {
+                        day,
+                        anchor,
+                        receipts,
+                    }) => {
+                        anchored.insert((day, anchor), receipts);
+                    }
                     Event::Known(replaced @ KnownEvent::JournalReplaced { .. }) => {
                         cited.push((e.seq, replaced));
                     }
@@ -390,6 +401,7 @@ pub(crate) fn scan(dir: &Path, tenant: TenantId, snapshot: Option<Snapshot>) -> 
     check_side_files(dir, &mut w, "scrub", K::ScrubMismatch, &scrubs)?;
     check_side_files(dir, &mut w, "damaged", K::QuarantineMismatch, &quarantines)?;
     check_tokens(dir, &mut w)?;
+    check_receipts(dir, &mut w, &anchored);
 
     Ok(Scan {
         report: VerifyReport {
@@ -408,6 +420,7 @@ pub(crate) fn scan(dir: &Path, tenant: TenantId, snapshot: Option<Snapshot>) -> 
         quarantined,
         seals,
         recorded_seals,
+        anchored: anchored.into_keys().collect(),
         cited,
     })
 }
@@ -567,6 +580,44 @@ fn check_tokens(dir: &Path, w: &mut Walk) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Le journal dit quels jours ont été ancrés : leur preuve doit encore être là, la même.
+fn check_receipts(
+    dir: &Path,
+    w: &mut Walk,
+    anchored: &BTreeMap<(Date, String), Vec<AnchorReceipt>>,
+) {
+    let mut missing = |file: String, detail: &str| {
+        w.push(AnomalyKind::AnchorMismatch, &file, None, None, detail);
+    };
+    for ((day, anchor), receipts) in anchored {
+        // Le nom vient du journal : pas question de sortir du dossier.
+        if anchor.contains(['/', '\\', '.']) {
+            missing(format!("anchors/{day}"), "nom d'ancre refusé");
+            continue;
+        }
+        if receipts.is_empty() && anchor == RFC3161 {
+            // Inscrit par une version d'avant, qui ne nommait pas le jeton.
+            let file = format!("anchors/{day}.{anchor}.tsr");
+            if !dir.join(&file).is_file() {
+                missing(file, "jeton d'horodatage absent");
+            }
+        }
+        for receipt in receipts {
+            let file = format!("anchors/{}", receipt.file);
+            let name = &receipt.file;
+            if name.contains(['/', '\\']) || !name.starts_with(&format!("{day}.{anchor}.")) {
+                missing(file, "nom de fichier refusé");
+                continue;
+            }
+            match files::read_bounded(&dir.join(&file), MAX_SIDE_FILE) {
+                Ok(bytes) if BlobHash::of(&bytes) == receipt.digest => {}
+                Ok(_) => missing(file, "différent de la preuve inscrite au journal"),
+                Err(_) => missing(file, "preuve d'ancrage absente ou illisible"),
+            }
+        }
+    }
 }
 
 /// Garde les anomalies de la plage ; celles sans numéro (fichiers, sceaux) restent toujours.

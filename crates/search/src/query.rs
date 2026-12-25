@@ -19,6 +19,8 @@ use tantivy::{DocId, Order, Score, Searcher, SegmentReader, Term};
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_CLAUSES: usize = 64;
 const MAX_PHRASE_TERMS: usize = 32;
+/// Mots de toute la recherche, expressions comprises.
+const MAX_TERMS: usize = 128;
 const MAX_LIMIT: usize = 500;
 const PREFIX_EXPANSIONS: u32 = 1000;
 /// Le score est arrondi : un curseur ne doit pas dépendre du dernier bit d'une somme flottante.
@@ -140,6 +142,19 @@ pub struct Hit {
     pub score: f32,
 }
 
+impl Hit {
+    /// De quoi reprendre juste après ce résultat, dans une page qu'on n'a pas rendue en entier.
+    pub fn cursor(&self, sort: Sort) -> Cursor {
+        Cursor {
+            sort,
+            // Conversion inverse de celle de `run`, exacte : un score tient en bien moins de 24 bits.
+            score: (self.score * SCORE_SCALE).round() as u32,
+            date: self.date,
+            id: self.message_id.0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Page {
     pub hits: Vec<Hit>,
@@ -170,7 +185,8 @@ pub(crate) fn parse(input: &str) -> Result<Vec<Clause>, SearchError> {
         return Err(SearchError::BadQuery("trop longue"));
     }
     let mut analyzer = text::analyzer();
-    let mut clauses = Vec::new();
+    let mut clauses: Vec<Clause> = Vec::new();
+    let mut words = 0;
     let mut rest = input.trim_start();
     while !rest.is_empty() {
         let negated = rest.starts_with('-');
@@ -217,13 +233,20 @@ pub(crate) fn parse(input: &str) -> Result<Vec<Clause>, SearchError> {
             [(word, parts)] if *parts == terms.len() => Some(word.clone()),
             _ => None,
         };
-        clauses.push(Clause {
+        let count = terms.len();
+        let clause = Clause {
             negated,
             prefix,
             terms,
             compact,
-        });
-        if clauses.len() > MAX_CLAUSES {
+        };
+        // Redire un mot n'y change rien, sauf le prix.
+        if clauses.contains(&clause) {
+            continue;
+        }
+        clauses.push(clause);
+        words += count;
+        if clauses.len() > MAX_CLAUSES || words > MAX_TERMS {
             return Err(SearchError::BadQuery("trop de mots"));
         }
     }
@@ -624,10 +647,18 @@ mod tests {
             parse(&"a ".repeat(3000)),
             Err(SearchError::BadQuery(_))
         ));
+        let distinct = |n: usize| (0..n).map(|i| format!("m{i} ")).collect::<String>();
         assert!(matches!(
-            parse(&"a ".repeat(100)),
+            parse(&distinct(100)),
             Err(SearchError::BadQuery(_))
         ));
+        assert_eq!(parse(&distinct(60)).unwrap().len(), 60);
+        // Répété, un mot n'est cherché qu'une fois ; vingt longues expressions sont trop.
+        assert_eq!(shape(&"a-1.b* c ".repeat(60)).len(), 2);
+        let long: String = (0..20)
+            .map(|i| format!("\"e{i} {}\" ", "a ".repeat(20)))
+            .collect();
+        assert!(matches!(parse(&long), Err(SearchError::BadQuery(_))));
     }
 
     #[test]

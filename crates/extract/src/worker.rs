@@ -292,6 +292,9 @@ fn serve(mut input: impl Read) -> io::Result<Extraction> {
 pub fn run_worker() -> ExitCode {
     // Le message d'une panique peut citer le document : on le tait.
     std::panic::set_hook(Box::new(|_| {}));
+    // Quand la mémoire manque, le noyau choisit : cette pièce, pas le serveur qui la lit. Se désigner
+    // est permis à tous. Un refus (`/proc` absent) ne change que ce choix, et n'a personne à qui le dire.
+    std::fs::write("/proc/self/oom_score_adj", "1000").ok();
     let Ok(result) = serve(io::stdin().lock()) else {
         return ExitCode::from(2);
     };

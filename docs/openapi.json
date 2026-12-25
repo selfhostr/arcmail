@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "0.1.0"
+    "version": "0.1.1"
   },
   "paths": {
     "/api/v1/abandoned-tenants": {
@@ -599,6 +599,37 @@
         }
       }
     },
+    "/api/v1/backup/resume": {
+      "post": {
+        "tags": [
+          "maintenance"
+        ],
+        "summary": "L'administrateur dit de sauvegarder dans le dossier réglé alors qu'il est vide, ou qu'une autre copie de\nl'instance s'en servait (`held` de `GET /backup`). Aucune sauvegarde n'est lancée.",
+        "operationId": "resume_backup",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupResume"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {},
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/clock": {
       "get": {
         "tags": [
@@ -795,6 +826,79 @@
         "security": [
           {}
         ]
+      }
+    },
+    "/api/v1/restored-access": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Les accès qu'une restauration complète a ramenés, tant que personne ne les a relus. `null` sinon.",
+        "operationId": "restored_access",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/RestoredAccess"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "users"
+        ],
+        "summary": "L'administrateur a relu utilisateurs et jetons. Retirer un utilisateur se fait par les routes habituelles.",
+        "operationId": "settle_restored_access",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoredAccessInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettledAccess"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/settings": {
@@ -3717,7 +3821,7 @@
         "tags": [
           "accounts"
         ],
-        "summary": "Essaie des réglages pas encore enregistrés, sans rien enregistrer ni archiver. Dix essais par\nminute et soixante par heure et par client, essais des comptes enregistrés compris.",
+        "summary": "Essaie des réglages pas encore enregistrés, sans rien enregistrer ni archiver. Dix essais par\nminute et soixante par heure et par client. Comptent aussi les essais des comptes enregistrés, et\nchaque connexion ratée d'un compte qui n'a encore jamais marché avec ses réglages.",
         "operationId": "imap_test",
         "parameters": [
           {
@@ -6028,7 +6132,8 @@
           "role",
           "accounts",
           "created_at",
-          "created_by"
+          "created_by",
+          "suspended"
         ],
         "properties": {
           "accounts": {
@@ -6074,6 +6179,10 @@
           },
           "role": {
             "$ref": "#/components/schemas/Role"
+          },
+          "suspended": {
+            "type": "boolean",
+            "description": "Revenu d'une sauvegarde : refusé tant que l'administrateur de l'instance ne l'a pas relu."
           }
         }
       },
@@ -6403,6 +6512,88 @@
         },
         "additionalProperties": false
       },
+      "BackupCopies": {
+        "type": "object",
+        "description": "Les copies de packs, partagées par toutes les sauvegardes du dossier réglé et relues par roulement.",
+        "required": [
+          "checked",
+          "repaired",
+          "damaged",
+          "damaged_snapshots"
+        ],
+        "properties": {
+          "checked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Copies relues au moins une fois.",
+            "minimum": 0
+          },
+          "damaged": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Copies abîmées que l'original ne permet pas de refaire.",
+            "minimum": 0
+          },
+          "damaged_snapshots": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Sauvegardes gardées dont un fichier propre (base, journal, pack encore ouvert) s'est abîmé. Rien ne\nles refait."
+          },
+          "last_repair": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "oldest_check": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "La plus ancienne relecture."
+          },
+          "repaired": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Copies trouvées abîmées sur le support, puis refaites depuis l'original.",
+            "minimum": 0
+          }
+        }
+      },
+      "BackupHeld": {
+        "type": "object",
+        "required": [
+          "reason",
+          "destination"
+        ],
+        "properties": {
+          "destination": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "`emptied` : le dossier a déjà servi et il est vide. `restored` : l'instance vient d'une restauration,\nl'originale s'en sert peut-être encore. `taken` : une instance restaurée l'a repris.",
+            "example": "emptied"
+          }
+        }
+      },
+      "BackupResume": {
+        "type": "object",
+        "required": [
+          "destination"
+        ],
+        "properties": {
+          "destination": {
+            "type": "string",
+            "description": "Le dossier réglé, tel qu'il a été montré."
+          }
+        },
+        "additionalProperties": false
+      },
       "BackupStatus": {
         "allOf": [
           {
@@ -6411,9 +6602,24 @@
           {
             "type": "object",
             "required": [
-              "missing"
+              "missing",
+              "copies"
             ],
             "properties": {
+              "copies": {
+                "$ref": "#/components/schemas/BackupCopies"
+              },
+              "held": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/BackupHeld",
+                    "description": "Rien n'est sauvegardé avant `POST /backup/resume`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "missing": {
                 "type": "array",
                 "items": {
@@ -6424,6 +6630,32 @@
             }
           }
         ]
+      },
+      "BackupVerdict": {
+        "type": "object",
+        "description": "Le même que celui de la ligne de commande.",
+        "required": [
+          "outcome",
+          "label",
+          "reasons"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`faithful` : rien ne manque par rapport à la dernière sauvegarde. `incomplete`. `damaged`.",
+            "example": "faithful"
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Ce qui manque, ou ne va pas."
+          }
+        }
       },
       "BodyText": {
         "type": "object",
@@ -6497,7 +6729,7 @@
         "properties": {
           "kind": {
             "type": "string",
-            "description": "`auth`, `connection`, `no_uid_plus`, `refused`, `inconsistent`, `unexpected`,\n`account_changed`, `restored`, `backup`, `clock`, `stopped` ou `internal`.",
+            "description": "`auth`, `address`, `connection`, `no_uid_plus`, `refused`, `inconsistent`, `unexpected`,\n`account_changed`, `restored`, `backup`, `clock`, `stopped` ou `internal`.",
             "example": "no_uid_plus"
           },
           "message": {
@@ -8620,7 +8852,7 @@
               "string",
               "null"
             ],
-            "description": "À repasser en `cursor` pour la page suivante. Absent : fin."
+            "description": "À repasser en `cursor` pour la page suivante. Absent : fin. Une page peut être plus courte que\n`limit` sans être la dernière."
           }
         }
       },
@@ -8665,7 +8897,8 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/EmailAddress"
-            }
+            },
+            "description": "Vingt au plus, comme `to`."
           },
           "has_attachments": {
             "type": "boolean"
@@ -8693,7 +8926,8 @@
             "minimum": 0
           },
           "subject": {
-            "type": "string"
+            "type": "string",
+            "description": "Le début, mille octets au plus. L'objet entier est dans la fiche."
           },
           "thread_count": {
             "type": "integer",
@@ -8937,6 +9171,10 @@
       "RestoreInput": {
         "type": "object",
         "properties": {
+          "accept_damage": {
+            "type": "boolean",
+            "description": "Remettre tout ce qui est sain malgré un pack abîmé dans la sauvegarde. Sans lui, un dégât la fait\nrefuser."
+          },
           "snapshot": {
             "type": [
               "string",
@@ -8946,6 +9184,117 @@
           }
         },
         "additionalProperties": false
+      },
+      "RestoredAccess": {
+        "type": "object",
+        "required": [
+          "backed_up_at",
+          "restored_at",
+          "users",
+          "tokens"
+        ],
+        "properties": {
+          "backed_up_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Mots de passe, droits et utilisateurs sont ceux de cette date."
+          },
+          "restored_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RestoredToken"
+            },
+            "description": "Refusés jusqu'à `POST /restored-access`."
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RestoredUser"
+            },
+            "description": "Ceux qui peuvent se connecter."
+          }
+        }
+      },
+      "RestoredAccessInput": {
+        "type": "object",
+        "required": [
+          "keep"
+        ],
+        "properties": {
+          "keep": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Jetons à remettre en service. Les autres jetons suspendus sont révoqués."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RestoredToken": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "role",
+          "tenant",
+          "tenant_name"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "tenant_name": {
+            "type": "string"
+          }
+        }
+      },
+      "RestoredUser": {
+        "type": "object",
+        "required": [
+          "id",
+          "login",
+          "instance_admin",
+          "tenants"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "instance_admin": {
+            "type": "boolean"
+          },
+          "login": {
+            "type": "string"
+          },
+          "tenants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Noms des clients où il a un rôle."
+          }
+        }
       },
       "Retention": {
         "type": "object",
@@ -9430,7 +9779,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Réseaux (CIDR) où un serveur IMAP peut se trouver. Vide : aucune restriction."
+            "description": "Réseaux (CIDR) où un serveur IMAP peut se trouver. Vide : les adresses publiques seulement.\nRempli : ceux-là seulement. Une adresse interne, d'horodatage comprise, doit être dans un réseau\nlui-même interne : `0.0.0.0/0` n'ouvre que les adresses publiques."
           },
           "mailbox_cleanup": {
             "type": "boolean",
@@ -9573,6 +9922,25 @@
         },
         "additionalProperties": false
       },
+      "SettledAccess": {
+        "type": "object",
+        "required": [
+          "kept",
+          "revoked"
+        ],
+        "properties": {
+          "kept": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "revoked": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "SetupRequest": {
         "type": "object",
         "required": [
@@ -9587,7 +9955,7 @@
           },
           "password": {
             "type": "string",
-            "description": "Dix caractères au moins."
+            "description": "Douze caractères au moins."
           },
           "token": {
             "type": "string",
@@ -10103,6 +10471,17 @@
           },
           "tenant": {
             "type": "string"
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BackupVerdict",
+                "description": "Absent d'un rapport gardé par une version d'avant."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "warnings": {
             "type": "array",
